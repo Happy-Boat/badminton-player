@@ -1,0 +1,160 @@
+"""Test the planned reward contracts without starting Isaac Sim."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+PROJECT = Path(__file__).resolve().parents[1]
+TASK = next((PROJECT / "source").rglob("shared_policy_wrapper.py")).parent
+
+
+@pytest.fixture(scope="module")
+def rewards():
+    package = ModuleType("test_badminton_mdp")
+    package.__path__ = [str(TASK / "mdp")]
+    sys.modules[package.__name__] = package
+    from test_badminton_mdp import planned_rewards
+
+    return planned_rewards
+
+
+def test_discounted_progress_telescopes_across_plan_switches_and_reset(rewards):
+    gamma = 0.995
+    trace = torch.tensor([[1.0, 2.0], [4.0, 0.50], [1.0, 3.0], [0.0, 8.0], [24.0, 24.0]])
+    # Side 0 follows a replan and times out. Side 1 switches into recovery
+    # and then completes an opening drill. The terminal candidate is ignored.
+    value = torch.tensor([0.4, 1.2])
+    total = torch.zeros_like(value)
+    for index, candidate in enumerate(trace):
+        done = torch.full((2,), index == len(trace) - 1)
+        gain, value = rewards.potential_transition(value, candidate, done, gamma)
+        total += gamma**index * gain
+    torch.testing.assert_close(total, torch.tensor([-0.4, -1.2]), rtol=1e-5, atol=2e-6)
+    torch.testing.assert_close(value, torch.zeros(2))
+
+
+def test_stance_swing_and_reach_are_distinct_signals(rewards):
+    root = torch.tensor([[-3.0, 0.0, 0.7], [-1.0, 0.0, 0.7], [-3.0, 0.0, 0.7], [-3.0, 0.0, 0.7]])
+    contact = torch.tensor([[-2.55, 0.0, 1.2]]).expand_as(root)
+    stance = torch.tensor([[-3.0, 0.0]]).expand((4, 2))
+    racket = contact.clone()
+    racket[1, 0] += 2.0
+    value = rewards.interception_potential(
+        root, torch.zeros_like(root), racket, torch.ones_like(racket), stance, contact, stance,
+        torch.full((4,), 0.10), torch.tensor([0.20, 0.20, -1.0, 0.20]),
+        torch.ones(4, dtype=torch.bool), torch.ones(4, dtype=torch.bool), torch.zeros(4, dtype=torch.bool),
+        torch.tensor([False, False, False, True]), 0,
+    )
+    assert 1.0 >= value[0] > value[1] > 0.0
+    torch.testing.assert_close(value[2:], torch.zeros(2))
+
+
+def test_point_and_opening_credit_are_exclusive_and_one_sided(rewards):
+    # Three official points followed by a successful serve, a successful
+    # return, and a receiver missing its only planned opening.
+    n = 6
+    env = SimpleNamespace(
+        cfg=SimpleNamespace(stage="planned_match"),
+        step_dt=0.02,
+        rally_winner=torch.tensor([0, 1, -1, 1, 0, -1]),
+        rally_just_resolved=torch.tensor([True, True, False, True, True, False]),
+        _shuttle_level=torch.tensor([0, 1, 1, -1, -1, -1]),
+        serve_active=torch.tensor([False, True, True, True, False, False]),
+        verified_serve_event=torch.tensor([[False, False], [False, True], [False, False], [False, True],
+                                           [False, False], [False, False]]),
+        opening_return_event=torch.tensor([[True, False], [False, False], [True, False], [False, False],
+                                            [True, False], [False, False]]),
+        verified_serve=torch.tensor([False, True, False, True, False, False]),
+        opening_return=torch.tensor([True, False, True, False, True, False]),
+        opening_reachable=torch.ones(n, dtype=torch.bool),
+        serve_server=torch.tensor([-1, 1, 1, 1, -1, -1]),
+        initial_hitter=torch.zeros(n, dtype=torch.long),
+        reset_buf=torch.ones(n, dtype=torch.bool),
+    )
+    for side in (0, 1):
+        point = rewards.agent_planned_point(env, side) * env.step_dt
+        strike = rewards.agent_planned_opening(env, side) * env.step_dt
+        sign = 1 - 2 * side
+        torch.testing.assert_close(point, torch.tensor([sign, -sign, 0, 0, 0, 0]).float())
+        expected = torch.tensor([0, 0, 0, 0, 1.0, -0.15] if side == 0 else [0, 0, 0, 1., 0, 0])
+        torch.testing.assert_close(strike, expected)
+    env.opening_reachable[-1] = False
+    assert rewards.agent_planned_opening(env, 0)[-1] == 0
+    env.cfg.stage = "planned_receive"
+    torch.testing.assert_close(rewards.agent_planned_point(env, 0), torch.zeros(n))
+
+
+def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_path):
+    pytest.importorskip("gymnasium")
+    pytest.importorskip("tensordict")
+    pytest.importorskip("rsl_rl.env")
+    spec = importlib.util.spec_from_file_location("test_badminton_wrappers", TASK / "shared_policy_wrapper.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class Court:
+        device = torch.device("cpu")
+        num_envs = 3
+        single_agent_action_dim = 2
+        max_episode_length = 100
+        cfg = SimpleNamespace(is_finite_horizon=True)
+        action_manager = SimpleNamespace(get_term=lambda name: SimpleNamespace(_joint_names=("Hip", "Arm")))
+        serve_active = torch.tensor([False, True, False])
+        serve_server = torch.tensor([-1, 1, -1])
+        initial_hitter = torch.tensor([1, 0, 0])
+        _shuttle_level = torch.tensor([-1, -1, 2])
+        agent_reward_buf = torch.tensor([[3., 4.], [5., 6.], [7., 8.]])
+        obs = {
+            "player_0": torch.full((3, 132), -1.0),
+            "player_1": torch.full((3, 132), +1.0),
+            "critic_0": torch.zeros((3, 5)),
+            "critic_1": torch.zeros((3, 5)),
+        }
+
+        @property
+        def unwrapped(self):
+            return self
+
+        def reset(self):
+            return self.obs, {}
+
+        def step(self, actions):
+            self.actions = actions
+            return self.obs, None, torch.tensor([False, True, False]), torch.zeros(3, dtype=torch.bool), {}
+
+    paths = []
+    for width, bias in ((124, -0.4), (132, 0.7)):
+        net = torch.nn.Linear(width, 2)
+        with torch.no_grad():
+            net.weight.zero_()
+            net.bias.fill_(bias)
+        path = tmp_path / f"policy{width}.pt"
+        torch.jit.trace(net.eval(), torch.zeros(1, width)).save(str(path))
+        paths.append(str(path))
+
+    court = Court()
+    wrapper = module.FrozenOpponentVecEnvWrapper(court, paths)
+    assert wrapper._opponent_widths == [124, 132]
+    assert wrapper.learner_side[:2].tolist() == [1, 1]
+    wrapper._opponent_index[:] = torch.tensor([0, 1, 0])
+    old_side = wrapper.learner_side.clone()
+    old_opponent = wrapper._opponent_index.clone()
+    obs, reward, done, extras = wrapper.step(torch.full((3, 2), 0.15))
+
+    actions = court.actions.view(3, 2, 2)
+    rows = torch.arange(3)
+    torch.testing.assert_close(actions[rows, old_side], torch.full((3, 2), 0.15))
+    torch.testing.assert_close(actions[rows, 1 - old_side], torch.tensor([[-0.4, -0.4], [0.7, 0.7], [-0.4, -0.4]]))
+    torch.testing.assert_close(reward, court.agent_reward_buf[rows, old_side])
+    torch.testing.assert_close(wrapper.learner_side[done == 0], old_side[done == 0])
+    torch.testing.assert_close(wrapper._opponent_index[done == 0], old_opponent[done == 0])
+    assert wrapper.learner_side[1] == 1
+    assert obs["policy"].shape == (3, 132)
+    assert obs["critic"].shape == (3, 137)
+    assert "time_outs" not in extras

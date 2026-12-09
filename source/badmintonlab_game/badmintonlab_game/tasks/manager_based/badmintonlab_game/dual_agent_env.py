@@ -286,12 +286,17 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self.plan_stance = torch.zeros((n, 2), device=self.device)
             self.plan_time = torch.zeros(n, device=self.device)
             self.plan_slack = torch.zeros(n, device=self.device)
+            self.plan_best_slack = torch.zeros(n, device=self.device)
             self.plan_valid = torch.zeros(n, dtype=torch.bool, device=self.device)
             self.plan_updated_step = torch.zeros(n, dtype=torch.long, device=self.device)
             self.opening_reachable = torch.zeros(n, dtype=torch.bool, device=self.device)
             self._episode_fell = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
             self.opening_return = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self.spawn_assistance_assigned = torch.zeros_like(self.opening_return)
             self.verified_return = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+            self.opening_return_event = torch.zeros_like(self.verified_return)
+            if cfg.planned_outcome_rewards:
+                self._planned_potential = torch.zeros((n, 2), device=self.device)
             self.verified_serve = torch.zeros_like(self.opening_return)
             self.verified_serve_event = torch.zeros_like(self.verified_return)
             self.verified_pressure = torch.zeros_like(self.verified_return, dtype=torch.float32)
@@ -480,6 +485,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
 
         if self.cfg.planned_interception:
             self.verified_return.zero_()
+            self.opening_return_event.zero_()
             self.verified_serve_event.zero_()
             self.verified_pressure.zero_()
         self.just_hit.zero_()
@@ -561,9 +567,11 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self.serve_wait_time += self.serve_pending.float() * float(self.step_dt)
         self.reset_buf = self.termination_manager.compute()
         if self.cfg.planned_interception:
-            self._episode_fell |= torch.stack(
+            self._currently_fallen = torch.stack(
                 [self._fallen(robot, slice(None)) for robot in self._robots], dim=-1
             )
+            self._first_fall = self._currently_fallen & ~self._episode_fell
+            self._episode_fell |= self._currently_fallen
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
         reward_0 = self.reward_manager.compute(dt=self.step_dt)
@@ -845,8 +853,10 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self.verified_pressure[:, side] = torch.where(
                 returned, self._outgoing_pressure, self.verified_pressure[:, side]
             )
-            self.opening_return |= returned & (self.initial_hitter == side) & (self.hit_count[:, side] == 1)
-            served = delivered & ~self._shot_is_return & self.serve_hit_legal[:, side]
+            opening = returned & (self.initial_hitter == side) & (self.hit_count[:, side] == 1)
+            self.opening_return_event[:, side] |= opening & ~self.opening_return
+            self.opening_return |= opening
+            served = delivered & ~self._shot_is_return & self.serve_hit_legal[:, side] & ~self.verified_serve
             self.verified_serve_event[:, side] |= served
             self.verified_serve |= served
 
@@ -870,6 +880,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.plan_stance[ids] = plan.stance
         self.plan_time[ids] = plan.time
         self.plan_slack[ids] = (plan.budget - plan.travel).clamp(-2.0, 2.0)
+        self.plan_best_slack[ids] = plan.best_slack
         self.plan_valid[ids] = plan.valid
         self.plan_updated_step[ids] = self.common_step_counter
         new_shot = self.just_hit[ids].any(dim=-1)
@@ -1676,10 +1687,14 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             legal_feed = self.opening_return[env_ids] & ~serve_mask
             legal_serve = self.verified_serve[env_ids] & serve_mask
             episode_metrics["Metrics/Plan/opening_reachable"] = self.opening_reachable[env_ids].float().mean()
+        unassisted = ~self.spawn_assistance_assigned[env_ids] if self.cfg.planned_interception else simulated
         if self._opening_practice_level is not None:
             practice = simulated & (self._shuttle_level[env_ids] < 0)
             shot = self._shuttle_shot[env_ids]
-            update_practice_counts(self._practice_counts, shot, practice & (shot >= 0), legal_feed)
+            measured = practice & (shot >= 0)
+            if self.cfg.planned_outcome_rewards:
+                measured &= unassisted
+            update_practice_counts(self._practice_counts, shot, measured, legal_feed)
             episode_metrics["Metrics/Practice/reset_fraction"] = practice.float().mean()
             completed = (legal_feed | legal_serve) & practice
             episode_metrics["Metrics/Practice/attempts_per_reset_batch"] = practice.sum()
@@ -1744,13 +1759,22 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                     if rows.numel() > 0:
                         fell[active_now == side] = self._fallen(robot, rows)
             elif self.cfg.planned_interception:
-                fell = self._episode_fell[env_ids].any(dim=-1)
+                episode_fell = self._episode_fell[env_ids]
+                if self.cfg.planned_outcome_rewards and self.cfg.stage == "planned_receive":
+                    fell = episode_fell.gather(1, receiver[:, None]).squeeze(1)
+                else:
+                    fell = episode_fell.any(dim=-1)
             else:
                 fell = self._fallen(self._robots[0], env_ids) | self._fallen(
                     self._robots[1], env_ids
                 )
             current_level = len(self._curriculum_levels) - 1
             current_mask = simulated & (self._shuttle_level[env_ids] == current_level)
+            if self.cfg.planned_outcome_rewards:
+                current_mask &= unassisted
+                eligible = simulated & non_serve & (self._shuttle_level[env_ids] >= 0) & unassisted
+                episode_metrics["Metrics/Plan/unassisted_returns"] = (eligible & legal_feed).sum()
+                episode_metrics["Metrics/Plan/unassisted_opportunities"] = eligible.sum()
             n_current = int(current_mask.sum())
             if n_current > 0:
                 feed_current = current_mask & non_serve
@@ -1834,6 +1858,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             shot_ids = self._shuttle_shot[env_ids]
             for shot, shot_id in SHOT_INDEX.items():
                 mask = (shot_ids == shot_id) & (self._shuttle_level[env_ids] >= 0)
+                if self.cfg.planned_outcome_rewards:
+                    mask &= unassisted
                 if bool(mask.any()):
                     episode_metrics[f"Metrics/Feed/{shot}_return"] = rate[mask].mean()
                     episode_metrics[f"Metrics/Feed/{shot}_fall"] = fell[mask].float().mean()
@@ -2075,6 +2101,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         if self.cfg.planned_interception:
             self.receive_side[env_ids] = self.next_hitter[env_ids]
             self.opening_return[env_ids] = False
+            if self.cfg.planned_outcome_rewards:
+                self._planned_potential[env_ids] = 0.0
             self._episode_fell[env_ids] = False
             self.verified_serve[env_ids] = False
             self._outgoing_pressure[env_ids] = 0.0

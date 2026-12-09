@@ -314,6 +314,9 @@ def reset_shuttle_for_stage(
     else:
         env_ids = env_ids.to(device=device)
     num_resets = len(env_ids)
+    assisted = getattr(env, "spawn_assistance_assigned", None)
+    if assisted is not None:
+        assisted[env_ids] = False
     if getattr(env.cfg, "serve_return_replay_path", None):
         if hasattr(env, "_shuttle_shot"):
             env._shuttle_shot[env_ids] = -1
@@ -726,6 +729,8 @@ def reset_shuttle_for_stage(
                         assist = float(level_spec.get("assist_fraction", 0.0))
                         if practice or (env.cfg.interception_spawn_assist and assist > 0):
                             probability = assistance[item_index] if practice else assist
+                            if not practice and env.cfg.planned_outcome_rewards:
+                                probability = min(probability, 0.65)
                             selected = (torch.rand(n_rows, device=device) < probability).nonzero(as_tuple=True)[0]
                             if selected.numel() > 0:
                                 assist_ids = ids[selected]
@@ -743,6 +748,8 @@ def reset_shuttle_for_stage(
                                 )
                                 scale = (0.75 * plan.budget / plan.travel.clamp_min(1e-6)).clamp(max=1.0)
                                 adjusted = plan.stance + scale[:, None] * (root - plan.stance)
+                                if assisted is not None:
+                                    assisted[assist_ids] = True
                                 root = torch.where(plan.valid[:, None], adjusted, root) * mirror
                                 root_x[selected], root_y[selected] = root.unbind(dim=-1)
 

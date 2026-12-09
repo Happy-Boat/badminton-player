@@ -15,6 +15,12 @@ from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 
 from . import mdp
 from .badminton_scene_cfg import _COURT_CFG, DualAgentSceneCfg
+from .mdp.planned_rewards import (
+    agent_planned_first_fall,
+    agent_planned_opening,
+    agent_planned_point,
+    agent_planned_progress,
+)
 from .mdp.shuttle import SERVE_SPAWN_X, SERVE_SPAWN_Y
 from .player1_cfg import EventsCfg as Player1EventsCfg
 from .player1_cfg import ObsCfg as Player1ObsCfg
@@ -691,6 +697,8 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
     # turn rather than the opening receiver.
     rally_targets: bool = False
     planned_interception: bool = False
+    planned_outcome_rewards: bool = False
+    planned_reward_gamma: float = 0.995
     interception_speed: float = 1.55
     interception_spawn_assist: bool = False
     opening_practice_fraction: float = 0.0
@@ -3989,7 +3997,9 @@ _stage["weights"].update(
 _STAGE_PRESETS["planned_match"] = _stage
 
 
-def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadmintonEnvCfg:
+def apply_stage(
+    cfg: DualAgentBadmintonEnvCfg, stage: str, *, planned_rewards: str = "outcome"
+) -> DualAgentBadmintonEnvCfg:
     """Apply a curriculum preset to an environment config in place.
 
     Besides the reward weights this also moves the two players to the stance the
@@ -4012,7 +4022,18 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
     cfg.bench_passive = bool(preset.get("bench_passive", True))
     cfg.rally_targets = bool(preset.get("rally_targets", False))
     cfg.planned_interception = bool(preset.get("planned_interception", False))
+    cfg.planned_outcome_rewards = cfg.planned_interception and planned_rewards == "outcome"
+    if cfg.planned_outcome_rewards:
+        # A training time cap is a terminal draw. Leave its terminal
+        # potential at zero and suppress the runner's timeout bootstrap.
+        cfg.is_finite_horizon = True
     cfg.interception_spawn_assist = bool(preset.get("interception_spawn_assist", False))
+    outcome_terms = {
+        "planned_progress": (agent_planned_progress, 1.0),
+        "planned_point": (agent_planned_point, 24.0),
+        "planned_opening": (agent_planned_opening, 12.0),
+        "planned_first_fall": (agent_planned_first_fall, -3.0),
+    }
     for side, (observations, rewards) in enumerate(
         ((cfg.observations.player_0, cfg.rewards), (cfg.observations.player_1, cfg.player_1_rewards))
     ):
@@ -4038,6 +4059,11 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
                 for name in names:
                     if hasattr(group, name):
                         delattr(group, name)
+        for name, (function, weight) in outcome_terms.items():
+            if cfg.planned_outcome_rewards:
+                setattr(rewards, name, RewTerm(func=function, weight=weight, params={"side": side}))
+            elif hasattr(rewards, name):
+                delattr(rewards, name)
     cfg.legal_return_gate = bool(preset.get("legal_return_gate", False))
     cfg.footwork_return_gate = bool(preset.get("footwork_return_gate", False))
     cfg.passive_x = float(preset.get("passive_x", cfg.passive_x))
@@ -4082,6 +4108,8 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
         preset.get("curriculum_fall", cfg.curriculum_fall_targets[0])
     )
     cfg.curriculum_window = int(preset.get("curriculum_window", cfg.curriculum_window))
+    if cfg.planned_outcome_rewards:
+        cfg.curriculum_window = 2048
     cfg.curriculum_hits_target = float(
         preset.get("curriculum_hits_target", cfg.curriculum_hits_target)
     )
@@ -4113,8 +4141,15 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
             f"start={level['name']} shots={[item['type'] for item in level['shots']]}",
             flush=True,
         )
+    weights = preset["weights"]
     for rewards in (cfg.rewards, cfg.player_1_rewards):
-        for name, weight in preset["weights"].items():
+        if cfg.planned_outcome_rewards:
+            weights = dict.fromkeys(
+                (name for name, term in vars(rewards).items() if isinstance(term, RewTerm) and name not in outcome_terms),
+                0.0,
+            )
+            weights.update(action_rate=-0.025, joint_limit=-0.5, racket_ground=-0.75, foot_slip=-0.05)
+        for name, weight in weights.items():
             getattr(rewards, name).weight = weight
         # Phase 1.5 terms must not leak into stages whose preset predates them:
         # stage switching keeps the previous weight unless it is reset here.

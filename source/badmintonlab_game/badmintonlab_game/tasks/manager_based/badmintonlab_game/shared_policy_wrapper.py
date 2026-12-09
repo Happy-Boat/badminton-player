@@ -74,18 +74,16 @@ class SharedPolicyVecEnvWrapper(VecEnv):
 
 
 class FrozenOpponentVecEnvWrapper(VecEnv):
-    """Expose only the receiver as a training sample; the server is frozen.
+    """Expose one PPO learner per court against frozen opponents.
 
-    The opponent policy owns the serving side while the learner owns the
-    receiving side. On reset the learner side is chosen as the receiver of the
-    official opening, so every sample trains a real return against a fixed
-    serving policy instead of letting both sides' gradients interfere.
+    The original single-server mode trains the receiver. Pool mode samples
+    opponents and player sides per rally and trains both serving and receiving.
     """
 
     def __init__(
         self,
         env: gym.Env,
-        opponent_checkpoint: str,
+        opponent_checkpoint: str | list[str],
         clip_actions: float | None = None,
         leg_action_scale: float = 1.0,
     ):
@@ -96,7 +94,11 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         self.num_envs = self.court_count
         self.num_actions = self.unwrapped.single_agent_action_dim
         self.max_episode_length = self.unwrapped.max_episode_length
-        self.opponent = torch.jit.load(opponent_checkpoint, map_location=self.device).eval()
+        self.pool_mode = isinstance(opponent_checkpoint, list)
+        paths = opponent_checkpoint if self.pool_mode else [opponent_checkpoint]
+        if not paths:
+            raise ValueError("Pass at least one TorchScript opponent.")
+        self.opponents = [torch.jit.load(path, map_location=self.device).eval() for path in paths]
         self._rows = torch.arange(self.num_envs, device=self.device)
         term = self.unwrapped.action_manager.get_term("player_0")
         names = list(term._joint_names)
@@ -107,6 +109,14 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         obs, _ = self.env.reset()
         self._raw_obs = obs
         self.learner_side = self._receiver_side()
+        self._opponent_index = torch.zeros_like(self.learner_side)
+        sample = obs["player_0"][:1]
+        self._opponent_widths = (
+            [self._opponent_width(policy, sample, path) for policy, path in zip(self.opponents, paths)]
+            if self.pool_mode else [sample.shape[-1]]
+        )
+        if self.pool_mode:
+            self._sample_matchups(self._rows)
 
     @property
     def unwrapped(self):
@@ -131,6 +141,39 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         server = self.unwrapped.serve_server
         return torch.where(server >= 0, 1 - server, torch.zeros_like(server))
 
+    def _sample_matchups(self, rows: torch.Tensor) -> None:
+        side = torch.randint(2, (rows.numel(),), device=self.device)
+        # In opening drills the learner owns the rewarded skill. In full
+        # rallies it sees both roles against each frozen policy.
+        raw = self.unwrapped
+        practice_owner = torch.where(raw.serve_active[rows], raw.serve_server[rows], raw.initial_hitter[rows])
+        self.learner_side[rows] = torch.where(raw._shuttle_level[rows] < 0, practice_owner, side)
+        self._opponent_index[rows] = torch.randint(len(self.opponents), (rows.numel(),), device=self.device)
+
+    @torch.inference_mode()
+    def _opponent_width(self, policy, sample: torch.Tensor, path: str) -> int:
+        widths = (132, 124) if sample.shape[-1] == 132 else (sample.shape[-1],)
+        for width in widths:
+            try:
+                result = policy(sample[:, :width])
+            except (RuntimeError, torch.jit.Error):
+                continue
+            if result.shape != (1, self.num_actions) or not torch.isfinite(result).all():
+                raise ValueError(f"Opponent {path} must return {self.num_actions} finite actions per player.")
+            return width
+        raise ValueError(f"Opponent {path} cannot accept one of these observation sizes: {widths}.")
+
+    @torch.inference_mode()
+    def _opponent_actions(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        if len(self.opponents) == 1:
+            return self.opponents[0](obs[:, :self._opponent_widths[0]]).to(actions)
+        output = torch.empty_like(actions)
+        for index, (policy, width) in enumerate(zip(self.opponents, self._opponent_widths)):
+            rows = (self._opponent_index == index).nonzero(as_tuple=True)[0]
+            if rows.numel():
+                output[rows] = policy(obs[rows, :width]).to(actions)
+        return output
+
     def _select(self, obs: dict[str, torch.Tensor], side: torch.Tensor, prefix: str) -> torch.Tensor:
         first = obs[f"{prefix}0"]
         second = obs[f"{prefix}1"]
@@ -146,12 +189,15 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         return TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
 
     def get_observations(self):
-        return self._agent_obs(self.unwrapped.observation_manager.compute())
+        self._raw_obs = self.unwrapped.observation_manager.compute()
+        return self._agent_obs(self._raw_obs)
 
     def reset(self):
         obs, extras = self.env.reset()
         self._raw_obs = obs
         self.learner_side = self._receiver_side()
+        if self.pool_mode:
+            self._sample_matchups(self._rows)
         return self._agent_obs(obs), extras
 
     def step(self, actions: torch.Tensor):
@@ -163,8 +209,7 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         learner_side = self.learner_side.clone()
         opponent_side = 1 - learner_side
         opponent_obs = self._select(self._raw_obs, opponent_side, "player_")
-        with torch.inference_mode():
-            opponent_actions = self.opponent(opponent_obs).to(device=self.device, dtype=actions.dtype)
+        opponent_actions = self._opponent_actions(opponent_obs, actions)
         if self.clip_actions is not None:
             opponent_actions = opponent_actions.clamp(-self.clip_actions, self.clip_actions)
         env_actions = torch.zeros(
@@ -175,8 +220,12 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         obs, _, terminated, truncated, extras = self.env.step(env_actions.reshape(self.num_envs, -1))
         rewards = self.unwrapped.agent_reward_buf[self._rows, learner_side]
         done = terminated | truncated
-        new_side = self._receiver_side()
-        self.learner_side = torch.where(done, new_side, learner_side)
+        if self.pool_mode:
+            rows = done.nonzero(as_tuple=True)[0]
+            if rows.numel():
+                self._sample_matchups(rows)
+        else:
+            self.learner_side = torch.where(done, self._receiver_side(), learner_side)
         self._raw_obs = obs
         if not self.cfg.is_finite_horizon:
             extras["time_outs"] = truncated

@@ -96,6 +96,14 @@ parser.add_argument(
     "--accelerated", action="store_true",
     help="Mix short, adaptive opening drills with the planned curriculum and full rallies.",
 )
+parser.add_argument(
+    "--planned-rewards", choices=("outcome", "legacy"), default="outcome",
+    help="Select outcome-based reward shaping or the previous reward weights for a planned stage.",
+)
+parser.add_argument(
+    "--opponent-pool", nargs="+", metavar="POLICY",
+    help="Train planned_match against one or more frozen TorchScript policies, sampled per rally.",
+)
 parser.add_argument("--freeze-curriculum", action="store_true", help="Disable curriculum promotion for controlled runs.")
 parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
 parser.add_argument("--video", action="store_true", help="Record training videos.")
@@ -164,6 +172,10 @@ if args_cli.accelerated and (
     or args_cli.serve_return_data or args_cli.frozen_opponent
 ):
     parser.error("--accelerated requires planned_receive or planned_match with the built-in openings")
+if args_cli.opponent_pool and (
+    args_cli.stage != "planned_match" or args_cli.frozen_opponent or args_cli.serve_return_data
+):
+    parser.error("--opponent-pool uses planned_match with normal serving and receiving roles")
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
@@ -244,7 +256,9 @@ def learn_until(runner, max_iterations: int, deadline: float) -> None:
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
-    apply_stage(env_cfg, args_cli.stage)
+    apply_stage(env_cfg, args_cli.stage, planned_rewards=args_cli.planned_rewards)
+    if env_cfg.planned_outcome_rewards and args_cli.stage == "planned_receive":
+        env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
     if args_cli.accelerated:
         env_cfg.opening_practice_fraction = 0.30
         env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
@@ -295,6 +309,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     if args_cli.freeze_curriculum:
         env_cfg.curriculum_window = 10**15
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
+    if env_cfg.planned_outcome_rewards:
+        env_cfg.planned_reward_gamma = float(agent_cfg.algorithm.gamma)
+        print(f"[INFO] Outcome rewards use the PPO discount {env_cfg.planned_reward_gamma:.6f}.", flush=True)
     if env_cfg.planned_interception and args_cli.experiment_name is None:
         agent_cfg.experiment_name = args_cli.stage
     if args_cli.learning_rate is not None:
@@ -350,7 +367,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 video_length=args_cli.video_length,
                 disable_logger=True,
             )
-        if args_cli.frozen_opponent:
+        if args_cli.opponent_pool:
+            paths = [retrieve_file_path(path) for path in args_cli.opponent_pool]
+            env = FrozenOpponentVecEnvWrapper(env, paths, clip_actions=agent_cfg.clip_actions)
+            print(f"[INFO] Frozen opponent pool: {len(paths)} policies, {env.num_envs} learners per step.")
+        elif args_cli.frozen_opponent:
             env = FrozenOpponentVecEnvWrapper(
                 env,
                 args_cli.frozen_opponent,

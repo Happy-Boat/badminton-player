@@ -33,6 +33,40 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 预算到点后停止新的仿真步和更新，保存最近一次完成的更新。先用 `--num_envs 4 --max_iterations 2`
 做冒烟测试，再依据实际训练吞吐量选择并行场地数。历史 checkpoint 和日志未包含在这个 Git 快照中。
 
+### 奖励与对手训练
+
+`planned_receive` 和 `planned_match` 默认使用新的 `outcome` 奖励。接球专项在首次有效回球后
+重开，接球方摔倒也会结束接球专项。加速模式的发球和回球专项分别在开局目标被确认后重开。
+普通对局的得分奖励为胜方 +24、负方 −24，训练超时记为平局。专项只给完成目标的球员一次
++12。开局被判为可达且最终失败时，该专项球员扣 1.8。过网后出界没有开局分。
+每方每回合第一次摔倒扣 3，并保留小幅关节越限、动作突变、脚滑及球拍撑地罚项。
+课程 `play` 的判分、发球、物理和策略导出接口保持原样。
+
+跑位、挥拍和回位用势函数差分 `gamma * Phi(next) - Phi(previous)` 引导。接球势函数考虑
+剩余时间、姿态、可达余量和球拍到击球点的距离，低球和发球鼓励向上送拍，高球允许平击和下压。
+终止状态的势值为零，`gamma` 从 PPO 读取。反复跑进跑出或等待目标刷新不会积累折扣后的额外收益。
+有站位辅助的球继续提供训练样本。晋级和练习采样的能力估计使用随机分配的无辅助样本，
+主课程在 2048 次无辅助回合后检查总门槛，并保留每种球型至少 128 次的检查。
+
+从零开始可先跑 `planned_receive --accelerated`，再用习得接球的 checkpoint 热启动
+`planned_match --accelerated`。已有能稳定回球的策略可直接进入对战训练。
+用同一起点比较旧奖励时，在命令上加 `--planned-rewards legacy`。旧模式保留原来的奖励
+权重、晋级窗口和辅助统计口径。比较结果看无辅助按球型的有效回球、合法发球和固定对手胜率。
+
+对已有的多个策略，可用导出的 TorchScript 建立固定对手池。每场对局随机选一个对手，
+正式对局的学习方随机换边，专项练习把发球或接球任务分给学习方。
+每个场地只把学习方的动作和回报交给 PPO。支持 132 维的新策略和本项目 124 维的旧策略。
+
+    python scripts/rsl_rl/train.py --headless --stage planned_match --accelerated \
+        --warm-start /path/to/receiver_checkpoint.pt \
+        --opponent-pool /path/to/player_A.pt /path/to/player_B.pt \
+        --num_envs 1024 --seed 42 --time-budget-hours 24
+
+差分奖励参考了 [Ng 等人的势函数奖励塑形](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf)
+和 [Grześ 对终止势值的处理](https://aamas.csc.liv.ac.uk/Proceedings/aamas2017/pdfs/p565.pdf)。
+接球、挥拍和对战分开练习的设计参考了 [人形羽毛球分阶段训练](https://arxiv.org/abs/2511.11218)
+与 [多智能体竞争训练](https://arxiv.org/abs/1710.03748)。
+
 ### 加速训练
 
 `--accelerated` 在每次重置时将 30% 的开局分配给短练习。从第一轮就接触高远球、吊球、
