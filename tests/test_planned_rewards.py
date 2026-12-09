@@ -158,3 +158,42 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
     assert obs["policy"].shape == (3, 132)
     assert obs["critic"].shape == (3, 137)
     assert "time_outs" not in extras
+
+
+def test_signed_flight_score_uses_actual_net_clearance_and_airborne_bounds(rewards):
+    from test_badminton_mdp.outgoing import outgoing_quality
+
+    # The linear fixtures cross the net, then finish on or off the far half.
+    # The last row is already across the net when the prediction starts.
+    states = torch.tensor([
+        [[1.0, 0.0, 2.2], [1.0, 0.0, 1.2], [1.0, 2.3, 2.2], [1.0, 0.0, 2.2], [-0.5, 0.0, 1.8]],
+        [[-1.0, 0.0, 2.0], [-1.0, 0.0, 1.0], [-1.0, 2.5, 2.0], [1.3, 0.0, 1.6], [-1.0, 0.0, 1.2]],
+        [[-3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [-3.0, 3.1, 0.0], [1.5, 0.0, 0.0], [-2.0, 0.0, 0.0]],
+        [[-9.0, 0.0, -1.0], [-9.0, 0.0, -1.0], [-9.0, 4.0, -1.0], [2.0, 0.0, -1.0], [-9.0, 0.0, -1.0]],
+    ])
+    quality = outgoing_quality(
+        states, torch.tensor([False, False, False, False, True]),
+        half_length=6.70, half_width=2.59, net_center=1.524, net_edge=1.55, net_half_width=3.05,
+    )
+    assert (quality > 0).tolist() == [True, False, False, False, True]
+    assert bool((quality.abs() <= 1).all())
+
+
+def test_dense_hit_direction_pays_immediately_and_settles_without_extra_return(rewards):
+    gamma = 0.995
+    previous = torch.tensor([7.0, 7.0])
+    initial = previous.clone()
+    carry = torch.zeros_like(previous)
+    both = torch.tensor([True, True])
+    quality = torch.tensor([0.85, -0.85])
+    cumulative = torch.zeros_like(previous)
+    for step in range(24):
+        tag = both if step == 0 else ~both
+        candidate, carry = rewards.outgoing_potential(
+            torch.full_like(previous, 2.0), previous, carry, both, tag, quality, both, 0.02,
+        )
+        delta, previous = rewards.potential_transition(previous, candidate, both if step == 23 else ~both, gamma)
+        if step == 0:
+            assert delta[0] > 0.0 > delta[1]
+        cumulative += gamma**step * delta
+    torch.testing.assert_close(cumulative, -initial, atol=2e-6, rtol=1e-6)

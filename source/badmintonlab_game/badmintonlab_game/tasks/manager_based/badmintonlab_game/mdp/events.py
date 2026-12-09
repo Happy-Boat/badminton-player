@@ -317,6 +317,7 @@ def reset_shuttle_for_stage(
     assisted = getattr(env, "spawn_assistance_assigned", None)
     if assisted is not None:
         assisted[env_ids] = False
+        env.contact_practice[env_ids] = False
     if getattr(env.cfg, "serve_return_replay_path", None):
         if hasattr(env, "_shuttle_shot"):
             env._shuttle_shot[env_ids] = -1
@@ -660,7 +661,8 @@ def reset_shuttle_for_stage(
                         ids = f_ids[mask]
                         receivers = f_receivers[mask]
                         start, velocity, landing, intercept = sample_shot(
-                            env, ids, receivers, spec
+                            env, ids, receivers, spec,
+                            practice_fraction=env.cfg.contact_practice_fraction if practice else 0.0,
                         )
                         root_state[rows, 7:10] = velocity
                         root_state[rows, :3] = start
@@ -731,20 +733,27 @@ def reset_shuttle_for_stage(
                             probability = assistance[item_index] if practice else assist
                             if not practice and env.cfg.planned_outcome_rewards:
                                 probability = min(probability, 0.65)
-                            selected = (torch.rand(n_rows, device=device) < probability).nonzero(as_tuple=True)[0]
+                            help_spawn = torch.rand(n_rows, device=device) < probability
+                            if practice and env.cfg.contact_practice_fraction > 0:
+                                help_spawn |= env.contact_practice[ids]
+                            selected = help_spawn.nonzero(as_tuple=True)[0]
                             if selected.numel() > 0:
                                 assist_ids = ids[selected]
                                 mirror = side_sign[selected, None]
                                 root = torch.stack((root_x[selected], root_y[selected]), dim=-1) * mirror
                                 pos = start[selected] - env.scene.env_origins[assist_ids]
                                 vel = velocity[selected]
+                                pos = torch.cat((mirror * pos[:, :2], pos[:, 2:]), dim=-1)
+                                vel = torch.cat((mirror * vel[:, :2], vel[:, 2:]), dim=-1)
+                                drag = env.shuttle_drag_estimate[assist_ids]
+                                mass = float(env.cfg.shuttle_mass)
+                                trajectory = (env._training_flight(pos, vel, drag, mass, 0.04, 75)
+                                              if env._training_flight else None)
                                 plan = plan_intercept(
-                                    torch.cat((mirror * pos[:, :2], pos[:, 2:]), dim=-1),
-                                    torch.cat((mirror * vel[:, :2], vel[:, 2:]), dim=-1),
-                                    root, torch.zeros_like(root), env.shuttle_drag_estimate[assist_ids],
-                                    float(env.cfg.shuttle_mass),
+                                    pos, vel, root, torch.zeros_like(root), drag, mass,
                                     serving=torch.zeros_like(assist_ids, dtype=torch.bool),
                                     speed_limit=level_spec["interception_speed"] if practice else env.cfg.interception_speed,
+                                    trajectory=trajectory,
                                 )
                                 scale = (0.75 * plan.budget / plan.travel.clamp_min(1e-6)).clamp(max=1.0)
                                 adjusted = plan.stance + scale[:, None] * (root - plan.stance)

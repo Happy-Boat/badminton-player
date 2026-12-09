@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import exp
 from typing import TYPE_CHECKING
 
 import torch
@@ -75,6 +76,26 @@ def interception_potential(
     return torch.where(on_turn, approach, recovery).masked_fill(fallen, 0.0)
 
 
+def outgoing_potential(
+    readiness: torch.Tensor,
+    previous: torch.Tensor,
+    handoff: torch.Tensor,
+    own_flight: torch.Tensor,
+    just_hit: torch.Tensor,
+    quality: torch.Tensor,
+    drill: torch.Tensor,
+    dt: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fade the hit-to-recovery transition while the outgoing ball is in flight."""
+    readiness_limit = torch.where(drill, 8.0, 3.0)
+    pre_hit = torch.minimum(previous.clamp_min(0.0), readiness_limit)
+    carried = torch.where(just_hit, pre_hit, handoff * exp(-dt / 0.20))
+    carried = carried.masked_fill(~own_flight, 0.0)
+    quality_term = torch.where(drill, 3.0, 1.5) * quality
+    candidate = torch.maximum(readiness, carried) + torch.where(own_flight, quality_term, 0.0)
+    return candidate, carried
+
+
 def agent_planned_progress(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
     """Emit a discounted progress difference, including at falls and resets."""
     robot = env._robots[side]
@@ -101,6 +122,14 @@ def agent_planned_progress(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
     # Larger guidance in opening drills. The mode is fixed for a whole rally.
     candidate = candidate * torch.where(drill, 8.0, 3.0)
     previous = env._planned_potential[:, side]
+    if getattr(env.cfg, "planned_dense_rewards", False):
+        own_flight = (env.last_hitter == side) & ~on_turn
+        handoff = env._strike_handoff[:, side]
+        candidate, carried = outgoing_potential(
+            candidate, previous, handoff, own_flight, env.just_hit[:, side],
+            env.outgoing_prediction, drill, env.step_dt,
+        )
+        handoff.copy_(carried.masked_fill(env.reset_buf, 0.0))
     reward, following = potential_transition(previous, candidate, env.reset_buf, env.cfg.planned_reward_gamma)
     previous.copy_(following)
     return reward / env.step_dt

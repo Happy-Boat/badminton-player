@@ -97,8 +97,12 @@ parser.add_argument(
     help="Mix short, adaptive opening drills with the planned curriculum and full rallies.",
 )
 parser.add_argument(
-    "--planned-rewards", choices=("outcome", "legacy"), default="outcome",
-    help="Select outcome-based reward shaping or the previous reward weights for a planned stage.",
+    "--planned-rewards", choices=("dense", "outcome", "legacy"), default="dense",
+    help="Choose outgoing-flight shaping, the previous outcome rewards, or the original rewards.",
+)
+parser.add_argument(
+    "--fast-training", action="store_true",
+    help="Fuse flight integration when Triton is available and skip substep diagnostic synchronization.",
 )
 parser.add_argument(
     "--opponent-pool", nargs="+", metavar="POLICY",
@@ -172,6 +176,10 @@ if args_cli.accelerated and (
     or args_cli.serve_return_data or args_cli.frozen_opponent
 ):
     parser.error("--accelerated requires planned_receive or planned_match with the built-in openings")
+if args_cli.fast_training and (
+    args_cli.stage not in ("planned_receive", "planned_match") or args_cli.planned_rewards == "legacy"
+):
+    parser.error("--fast-training requires a planned stage with dense or outcome rewards")
 if args_cli.opponent_pool and (
     args_cli.stage != "planned_match" or args_cli.frozen_opponent or args_cli.serve_return_data
 ):
@@ -257,12 +265,19 @@ def learn_until(runner, max_iterations: int, deadline: float) -> None:
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
     apply_stage(env_cfg, args_cli.stage, planned_rewards=args_cli.planned_rewards)
+    env_cfg.fast_training = args_cli.fast_training
+    if env_cfg.planned_interception:
+        print(f"[INFO] Planned rewards: {args_cli.planned_rewards}", flush=True)
     if env_cfg.planned_outcome_rewards and args_cli.stage == "planned_receive":
         env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
     if args_cli.accelerated:
         env_cfg.opening_practice_fraction = 0.30
+        if env_cfg.planned_dense_rewards:
+            env_cfg.contact_practice_fraction = 0.55
         env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
         print("[INFO] Accelerated curriculum: 30% opening practice at reset.", flush=True)
+        if env_cfg.contact_practice_fraction:
+            print("[INFO] Near-contact starts enabled for eligible auxiliary receives.", flush=True)
     if args_cli.passive_action_scale is not None:
         env_cfg.passive_action_scale = args_cli.passive_action_scale
         print(f"[INFO] Passive action scale: {env_cfg.passive_action_scale}", flush=True)

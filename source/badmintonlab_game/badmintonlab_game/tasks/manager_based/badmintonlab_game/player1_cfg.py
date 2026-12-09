@@ -146,19 +146,22 @@ def racket_state(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tenso
 
 
 def _predict_shuttle_features(
-    position: torch.Tensor, velocity: torch.Tensor, drag_k: torch.Tensor
+    position: torch.Tensor, velocity: torch.Tensor, drag_k: torch.Tensor, rollout=None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Roll out in court coordinates once and compute both crossing directions."""
-    gravity = position.new_tensor((0.0, 0.0, _GRAVITY_Z))
     dt = 0.05
-    trajectory = [position]
-    p, v = position, velocity
-    for _ in range(60):
-        speed = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
-        v = v + dt * (-(drag_k / _NOMINAL_MASS) * speed * v + gravity)
-        p = p + dt * v
-        trajectory.append(p)
-    trajectory = torch.stack(trajectory)
+    if rollout is not None:
+        trajectory = rollout(position, velocity, drag_k, _NOMINAL_MASS, dt, 60, split=False)
+    else:
+        gravity = position.new_tensor((0.0, 0.0, _GRAVITY_Z))
+        trajectory = [position]
+        p, v = position, velocity
+        for _ in range(60):
+            speed = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
+            v = v + dt * (-(drag_k / _NOMINAL_MASS) * speed * v + gravity)
+            p = p + dt * v
+            trajectory.append(p)
+        trajectory = torch.stack(trajectory)
 
     rows = torch.arange(position.shape[0], device=position.device)
     z = trajectory[..., 2]
@@ -200,7 +203,11 @@ def shuttle_prediction(
             drag_k = position.new_full((position.shape[0], 1), _NOMINAL_DRAG_K)
         else:
             drag_k = drag_k.reshape(-1, 1).to(position)
-        features = _predict_shuttle_features(position, velocity, drag_k)
+        rollout = getattr(env, "_training_flight", None)
+        if rollout is None:
+            features = _predict_shuttle_features(position, velocity, drag_k)
+        else:
+            features = _predict_shuttle_features(position, velocity, drag_k, rollout)
         if tick is not None:
             env._paired_shuttle_prediction = (key, asset_cfg.name, features)
 

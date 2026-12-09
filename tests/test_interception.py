@@ -300,3 +300,39 @@ def test_training_substep_keeps_course_fault_order():
     assert match.out_fault.tolist() == [False, False, False, True, False]
     assert match.delivered.tolist() == [False, False, True, False, False]
     assert match.rally_winner.tolist() == [-1, 1, 1, 1, 0]
+
+
+def test_contact_practice_restarts_preserve_the_source_trajectory():
+    start = torch.tensor([[4.5, 0.3, 2.2], [3.1, -0.3, 3.2], [-2.0, 0.0, 0.02]])
+    vel = torch.tensor([[-14.0, 0.8, 11.0], [-19.0, 0.3, -2.0], [0.0, 0.0, 0.0]])
+    drag = torch.full((3, 1), shuttle.NOMINAL_DRAG_K)
+    refs = shuttle.integrate(start, vel, drag, shuttle.NOMINAL_MASS, shuttle.SIM_DT, 800)
+    positions, velocities, valid = shuttle.contact_practice_starts(start, vel)
+    assert valid[:, 0].any() and not valid[:, 2].any()
+    for level, row in valid.nonzero(as_tuple=False).tolist():
+        start_idx = (refs[:, row] - positions[level, row]).square().sum(dim=-1).argmin().item()
+        assert start_idx * shuttle.SIM_DT >= 0.17
+        resumed = shuttle.integrate(
+            positions[level, row:row + 1], velocities[level, row:row + 1], drag[row:row + 1],
+            shuttle.NOMINAL_MASS, shuttle.SIM_DT, 100,
+        )
+        torch.testing.assert_close(resumed[:, 0], refs[start_idx:start_idx + 101, row], atol=0.0003, rtol=0)
+
+
+def test_fused_flight_matches_reference_when_cuda_or_interpreter_is_available():
+    import os
+
+    if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("Requires CUDA or TRITON_INTERPRET=1.")
+    pytest.importorskip("triton")
+    cuda = load_module("badminton_cuda_flight", generator.PACKAGE_DIR / "mdp" / "cuda_flight.py")
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    generator_rng = torch.Generator(device=device).manual_seed(35)
+    pos = torch.randn(143, 3, device=device, generator=generator_rng)
+    vel = torch.randn(143, 3, device=device, generator=generator_rng) * 13
+    drag = torch.rand(143, 1, device=device, generator=generator_rng) * 0.0013
+    for split in (False, True):
+        reference = shuttle.predict_flight if split else shuttle.integrate
+        expected = reference(pos, vel, drag, shuttle.NOMINAL_MASS, 0.04, 75)
+        actual = cuda.integrate_cuda(pos, vel, drag, shuttle.NOMINAL_MASS, 0.04, 75, split)
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=8e-5)

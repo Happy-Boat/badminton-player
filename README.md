@@ -16,7 +16,7 @@ Booster T1 羽毛球机器人共享策略自对弈训练，基于 Isaac Lab 和 
 python -m pip install -e source/badmintonlab_game
 ```
 
-## 24 小时训练
+## 8 小时训练
 
 `planned_receive` 是默认的接球训练，`planned_match` 是面向课程评测的对战训练。
 两者都用 1 kHz 物理和 50 Hz 神经网络策略。规划器用当前球速和机器人状态，
@@ -24,8 +24,9 @@ python -m pip install -e source/badmintonlab_game
 逐步缩减辅助，最后加入无辅助的混合喂球。`planned_match` 还会增加课程规则发球，
 最后一级只用规则发球开局。训练和提交配置使用彼此镜像的靠近发球击球点的准备站位，球仍由课程环境放置。
 
-    python scripts/rsl_rl/train.py --headless --stage planned_match \
-        --num_envs 1024 --seed 42 --time-budget-hours 24
+    python scripts/rsl_rl/train.py --headless --stage planned_match --planned-rewards dense \
+        --accelerated --fast-training --num_envs 1024 --seed 42 \
+        --time-budget-hours 8 --run_name dense_8h
 
 如果持有旧的原生 `model_5200.pt`，在该命令上加
 `--warm-start /path/to/model_5200.pt --reset-noise --noise-std 0.18`。热启动保留原有
@@ -35,7 +36,7 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 
 ### 奖励与对手训练
 
-`planned_receive` 和 `planned_match` 默认使用新的 `outcome` 奖励。接球专项在首次有效回球后
+`planned_receive` 和 `planned_match` 的训练入口默认用 `dense` 奖励。接球专项在首次有效回球后
 重开，接球方摔倒也会结束接球专项。加速模式的发球和回球专项分别在开局目标被确认后重开。
 普通对局的得分奖励为胜方 +24、负方 −24，训练超时记为平局。专项只给完成目标的球员一次
 +12。开局被判为可达且最终失败时，该专项球员扣 1.8。过网后出界没有开局分。
@@ -44,14 +45,16 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 
 跑位、挥拍和回位用势函数差分 `gamma * Phi(next) - Phi(previous)` 引导。接球势函数考虑
 剩余时间、姿态、可达余量和球拍到击球点的距离，低球和发球鼓励向上送拍，高球允许平击和下压。
+新奖励在触球后的首个控制步根据实测出球速度预测过网高度、出界和落点安全余量。
+出球质量进入原有势值，触球前的准备势值按 0.20 秒时间常数逐渐衰减，让机器人转入回位。
 终止状态的势值为零，`gamma` 从 PPO 读取。反复跑进跑出或等待目标刷新不会积累折扣后的额外收益。
 有站位辅助的球继续提供训练样本。晋级和练习采样的能力估计使用随机分配的无辅助样本，
 主课程在 2048 次无辅助回合后检查总门槛，并保留每种球型至少 128 次的检查。
 
 从零开始可先跑 `planned_receive --accelerated`，再用习得接球的 checkpoint 热启动
 `planned_match --accelerated`。已有能稳定回球的策略可直接进入对战训练。
-用同一起点比较旧奖励时，在命令上加 `--planned-rewards legacy`。旧模式保留原来的奖励
-权重、晋级窗口和辅助统计口径。比较结果看无辅助按球型的有效回球、合法发球和固定对手胜率。
+用 `--planned-rewards outcome` 可复现上一版的跑位、挥拍和回位塑形。
+`legacy` 对应更早的奖励权重、晋级窗口和辅助统计口径。
 
 对已有的多个策略，可用导出的 TorchScript 建立固定对手池。每场对局随机选一个对手，
 正式对局的学习方随机换边，专项练习把发球或接球任务分给学习方。
@@ -73,21 +76,23 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 网前球、平抽和杀球。`planned_match` 的短练习中也包含官方发球。完成一次有效回球或发球后，
 练习立即重置，常规对局仍按原规则继续。采样优先练成功率居中的球型，每类球都有保底份额，
 掌握得越好就越少使用接球站位辅助。主课程只根据自身档位的回球、发球和摔倒统计晋级。
-
-    python scripts/rsl_rl/train.py --headless --stage planned_match --accelerated \
-        --num_envs 1024 --seed 42 --time-budget-hours 24
+在 `dense` 下，合格的辅助接球有 55% 的概率直接从同一条来球轨迹的后段开始，剩余击球时间
+约 0.25、0.40 或 0.55 秒。缩短来球都标为辅助样本。
 
 两个球员共用一次球路积分，观测仍按各自坐标系计算。发球机启动时把所有合格球汇入同一个池，
 并复用固定阻力下的落点预测。接触和判分仍在每个物理子步执行，常见路径使用固定形状的张量
 掩码，以减少 CPU 等待 GPU 的次数。此次改动保留 1 kHz 物理和 50 Hz 控制默认值。
+`--fast-training` 用 Triton 将每批轨迹的完整积分融合为一次 CUDA 调用，并略过逐子步击球几何诊断。
+成功启用时日志会显示 `Fused CUDA trajectory integration active`。Triton 不可用时自动用 PyTorch 积分。
 
-可用同一份起始权重、随机种子和并行场地数各跑一次带与不带 `--accelerated` 的实验。
-用以下命令查看采样吞吐量、采集和 PPO 更新耗时，以及练习球型的估计回球率。
+以下命令分别测轨迹积分耗时和训练吞吐量。训练报告还显示无辅助有效回球率、可达来球的触球率和触球后的有效回球率。
 
+    python tools/benchmark_flight.py --batch 1024
     python tools/report_training.py --run logs/rsl_rl/planned_match/运行目录
 
-学习速度按固定仿真步数与固定墙钟时间分别比较。用下面的 `eval_hit_move.py --level 3`
-测无站位辅助的各球型接球率，再用课程 `play` 对固定对手评估胜率。
+吞吐量用同一块 GPU、起始权重、种子及场地数比较带与不带 `--fast-training` 的 `Perf/total_fps`。
+学习速度用 `outcome` 作基线，比较达到同一个无辅助有效回球率目标所需的样本数和墙钟时间。
+用下面的 `eval_hit_move.py --level 3` 测无站位辅助的各球型回球率，用课程 `play` 对固定对手比较 8 小时后的胜率。
 开局练习参考了根据当前能力分配样本的思路。采样指标用本项目的有效回球率。
 [Prioritized Level Replay](https://proceedings.mlr.press/v139/jiang21b.html) ·
 [分阶段人形羽毛球](https://arxiv.org/abs/2511.11218)
