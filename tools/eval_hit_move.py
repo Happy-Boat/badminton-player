@@ -43,10 +43,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "rsl
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="BadmintonLab-Game")
 parser.add_argument(
-    "--stage", default="hit_move", choices=("hit_move", "hit_move_p1", "p1_footwork", "p1_footwork_speed", "p1_front", "p1_front_net", "p1_front_net_l75", "p1_all", "p1_all_l90", "p1_l0_rehearsal", "hit_move_widen", "match")
+    "--stage", default="hit_move", choices=("hit_move", "hit_move_p1", "p1_footwork", "p1_footwork_speed", "p1_front", "p1_front_net", "p1_front_net_l75", "p1_all", "p1_all_l90", "p1_l0_rehearsal", "hit_move_widen", "match", "planned_receive")
 )
 parser.add_argument("--checkpoint", required=True, help="Native RSL-RL checkpoint to evaluate.")
+parser.add_argument("--legacy-checkpoint", action="store_true", help="Run a 124-input baseline on the planned court.")
+parser.add_argument("--full-opponent-observations", action="store_true", help="Use the old planned actor inputs.")
+parser.add_argument("--vary-opponent-stance", action="store_true",
+                    help="Independently vary the opponent's position and yaw on planned ball-machine feeds.")
 parser.add_argument("--num_envs", type=_positive_int, default=32, help="Number of parallel two-player courts.")
+parser.add_argument("--level", type=_nonnegative_int, help="Evaluate only this stage curriculum level.")
 parser.add_argument("--opportunities", type=_positive_int, default=1024, help="Number of completed opening receives.")
 parser.add_argument("--seed", type=_nonnegative_int, default=42)
 parser.add_argument("--output", type=Path, default=Path("artifacts/hit_move_eval.json"))
@@ -82,30 +87,28 @@ args_cli.headless = True
 args_cli.enable_cameras = False
 if args_cli.output.exists():
     parser.error(f"output already exists; refusing to overwrite: {args_cli.output}")
+if args_cli.vary_opponent_stance and args_cli.stage != "planned_receive":
+    parser.error("--vary-opponent-stance requires planned_receive.")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
+import badmintonlab_game.tasks  # noqa: F401,E402
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
-from rsl_rl.runners import OnPolicyRunner  # noqa: E402
-
-from isaaclab.utils.assets import retrieve_file_path  # noqa: E402
-from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
-
-import badmintonlab_game.tasks  # noqa: F401,E402
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env_cfg import (  # noqa: E402
     apply_stage,
-)
-from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import (  # noqa: E402
-    SharedPolicyVecEnvWrapper,
 )
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.mdp.shuttle import (  # noqa: E402
     shot_name,
 )
-
-from common import load_weights, prepare_agent_cfg  # noqa: E402
-
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import (  # noqa: E402
+    SharedPolicyVecEnvWrapper,
+)
+from common import load_interception_warmstart, load_weights, prepare_agent_cfg  # noqa: E402
+from isaaclab.utils.assets import retrieve_file_path  # noqa: E402
+from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
+from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 # These values are cleared or overwritten by the automatic reset in
 # DualAgentBadmintonEnv.step(), before SharedPolicyVecEnvWrapper returns.
@@ -251,7 +254,11 @@ def _summarize(records: list[dict]) -> dict:
         "successes": valid_returns,
         "net_crosses": sum(bool(record["net_cross"]) for record in records),
         "success_metric": "valid_return",
-        "metrics": {name: _binary_summary(records, name) for name in _BINARY_METRICS},
+        "metrics": {
+            name: _binary_summary(records, name)
+            for name in (*_BINARY_METRICS, "planner_reachable")
+            if name != "planner_reachable" or (records and name in records[0])
+        },
         "movement": {name: _numeric_summary(records, name) for name in _NUMERIC_METRICS},
         "episode_length": {
             "count": len(lengths),
@@ -267,6 +274,10 @@ def _summarize(records: list[dict]) -> dict:
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg, agent_cfg) -> None:
     apply_stage(env_cfg, args_cli.stage)
+    env_cfg.opponent_invariant_actor &= not (args_cli.legacy_checkpoint or args_cli.full_opponent_observations)
+    env_cfg.independent_feed_opponent = args_cli.vary_opponent_stance
+    env_cfg.interception_spawn_assist = False
+    env_cfg.curriculum_window = 10**15
     if args_cli.no_single_side:
         env_cfg.single_side = False
         env_cfg.freeze_passive = False
@@ -289,8 +300,15 @@ def main(env_cfg, agent_cfg) -> None:
         env_cfg.curriculum_state_path = str(scratch)
         print(f"[EVAL] curriculum restored from {args_cli.curriculum_state} (copy {scratch})", flush=True)
     else:
-        env_cfg.curriculum_enabled = False
+        env_cfg.curriculum_enabled = env_cfg.planned_interception
         env_cfg.curriculum_state_path = None
+    if args_cli.level is not None:
+        if args_cli.curriculum_state or args_cli.feed_level or args_cli.feed_plan:
+            raise ValueError("--level cannot be combined with feed or curriculum state overrides.")
+        if not env_cfg.curriculum_plan or args_cli.level >= len(env_cfg.curriculum_plan):
+            raise ValueError(f"Invalid level {args_cli.level} for stage {args_cli.stage}.")
+        env_cfg.curriculum_plan = [env_cfg.curriculum_plan[args_cli.level]]
+        env_cfg.curriculum_enabled = True
     if args_cli.feed_level is not None:
         if not args_cli.feed_level.is_file():
             parser.error(f"feed level not found: {args_cli.feed_level}")
@@ -303,7 +321,6 @@ def main(env_cfg, agent_cfg) -> None:
         env_cfg.launch_target_x = tuple(level["target_x"])
         env_cfg.launch_y_limit = float(level["y_limit"])
         print(f"[EVAL] feed level overridden from {args_cli.feed_level}: {level}", flush=True)
-    feed_plan_levels: list[dict] | None = None
     if args_cli.feed_plan is not None:
         if not args_cli.feed_plan.is_file():
             parser.error(f"feed plan not found: {args_cli.feed_plan}")
@@ -312,6 +329,7 @@ def main(env_cfg, agent_cfg) -> None:
         env_cfg.curriculum_enabled = True
         env_cfg.curriculum_state_path = None
         env_cfg.curriculum_plan = feed_plan_levels
+        env_cfg.curriculum_unlock_all = True
         print(
             f"[EVAL] feed plan from {args_cli.feed_plan}: "
             f"{[level.get('name') for level in feed_plan_levels]}",
@@ -333,21 +351,13 @@ def main(env_cfg, agent_cfg) -> None:
         clip_actions=agent_cfg.clip_actions,
     )
     raw = env.unwrapped
-    if feed_plan_levels is not None:
-        # The env only unlocks the first plan level at construction; an
-        # evaluation of a mix must unlock every level in the file.
-        raw._curriculum_levels = [
-            raw._normalize_curriculum_level(level) for level in feed_plan_levels
-        ]
-        raw._apply_curriculum_level(raw._curriculum_levels[-1])
-        raw._set_gates_from_level(raw._curriculum_levels[-1])
-        print(
-            f"[EVAL] unlocked {len(raw._curriculum_levels)} feed levels "
-            f"up to {raw._curriculum_levels[-1].get('name')}",
-            flush=True,
-        )
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
-    load_weights(runner, checkpoint)
+    if args_cli.legacy_checkpoint:
+        if not env_cfg.planned_interception:
+            raise ValueError("--legacy-checkpoint requires the planned_receive stage.")
+        load_interception_warmstart(runner, checkpoint)
+    else:
+        load_weights(runner, checkpoint)
     policy = runner.get_inference_policy(device=env.device)
     obs = env.get_observations()
 
@@ -365,6 +375,9 @@ def main(env_cfg, agent_cfg) -> None:
         snapshots["landing_target"] = raw._landing_target[env_ids].detach().clone()
         snapshots["shuttle_shot"] = raw._shuttle_shot[env_ids].detach().clone()
         snapshots["fell"] = _falls(raw, env_ids).detach().clone()
+        if env_cfg.planned_interception:
+            snapshots["opening_return"] = raw.opening_return[env_ids].clone()
+            snapshots["opening_reachable"] = raw.opening_reachable[env_ids].clone()
         origins = raw.scene.env_origins[env_ids]
         snapshots["root_xy"] = torch.stack(
             [robot.data.root_pos_w[env_ids, :2] - origins[:, :2] for robot in raw._robots],
@@ -437,7 +450,6 @@ def main(env_cfg, agent_cfg) -> None:
             new_net_fault = events["net_fault"] & ~net_seen
             new_out_fault = events["out_fault"] & ~out_seen
             receiver_fault = (new_net_fault | new_out_fault) & (events["last_hitter"] == receiver)
-            opponent_fault = (new_net_fault | new_out_fault) & (events["last_hitter"] == 1 - receiver)
             receiver_net_fault |= new_net_fault & (events["last_hitter"] == receiver)
             receiver_out_fault |= new_out_fault & (events["last_hitter"] == receiver)
             opponent_net_fault |= new_net_fault & (events["last_hitter"] == 1 - receiver)
@@ -529,7 +541,9 @@ def main(env_cfg, agent_cfg) -> None:
                     "episode_length": age[done_ids].cpu().tolist(),
                     "receiver_contact": contact[done_ids].cpu().tolist(),
                     "net_cross": net_cross[done_ids].cpu().tolist(),
-                    "valid_return": valid_return[done_ids].cpu().tolist(),
+                    "valid_return": (
+                        snapshots["opening_return"] if env_cfg.planned_interception else valid_return[done_ids]
+                    ).cpu().tolist(),
                     "valid_return_unresolved": unresolved[done_ids].cpu().tolist(),
                     "receiver_no_fall": (~receiver_fell[done_ids]).cpu().tolist(),
                     "any_no_fall": (~any_fall[done_ids]).cpu().tolist(),
@@ -571,6 +585,8 @@ def main(env_cfg, agent_cfg) -> None:
                     "travel_efficiency": _nan_to_none(efficiency),
                     "max_speed": _pick2(snapshots["_episode_max_speed"]).cpu().tolist(),
                 }
+                if env_cfg.planned_interception:
+                    values["planner_reachable"] = snapshots["opening_reachable"].cpu().tolist()
                 for index in range(done_ids.numel()):
                     records.append({name: batch[index] for name, batch in values.items()})
 
@@ -606,6 +622,8 @@ def main(env_cfg, agent_cfg) -> None:
     result = {
         "schema_version": 1,
         "checkpoint": str(checkpoint),
+        "opponent_invariant_actor": env_cfg.opponent_invariant_actor,
+        "vary_opponent_stance": env_cfg.independent_feed_opponent,
         "seed": int(env_cfg.seed),
         "requested_opportunities": args_cli.opportunities,
         "actual_opportunities": len(records),
@@ -615,6 +633,7 @@ def main(env_cfg, agent_cfg) -> None:
         "config": {
             "task": args_cli.task,
             "stage": args_cli.stage,
+            "level_override": args_cli.level,
             "num_envs": court_count,
             "policy_samples_per_step": env.num_envs,
             "opportunities": args_cli.opportunities,

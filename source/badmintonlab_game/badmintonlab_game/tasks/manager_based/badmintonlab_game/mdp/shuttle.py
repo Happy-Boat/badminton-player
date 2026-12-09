@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 
@@ -39,6 +40,9 @@ TARGET_Y_LIMIT = 2.0
 MIN_CROSS_TO_LAND = 0.9
 # The racket-height contact point the policy's observation and shaping use.
 INTERCEPT_HEIGHT = 1.6
+POLICY_INTERCEPTION_SPEED = 1.55
+SERVE_SPAWN_X = (3.13, 3.43)
+SERVE_SPAWN_Y = (0.11, 0.33)
 LAUNCH_POOL_SIZE = 4096
 # Physics substep used by the scene; pools are sampled under the coarser
 # validation step and re-checked here before they enter the reset event.
@@ -229,11 +233,183 @@ def integrate(pos: torch.Tensor, vel: torch.Tensor, drag_k: torch.Tensor, mass: 
     return torch.stack(trajectory, dim=0)
 
 
+class InterceptionPlan(NamedTuple):
+    contact: torch.Tensor
+    stance: torch.Tensor
+    time: torch.Tensor
+    travel: torch.Tensor
+    budget: torch.Tensor
+    best_slack: torch.Tensor
+    valid: torch.Tensor
+
+    @property
+    def reachable(self) -> torch.Tensor:
+        return self.valid & (self.travel <= self.budget)
+
+
+def predict_flight(
+    pos: torch.Tensor, vel: torch.Tensor, drag_k: torch.Tensor, mass: float, dt: float, steps: int
+) -> torch.Tensor:
+    """Roll out gravity and quadratic drag using symmetric split steps.
+
+    The drag-only velocity update is exact. High initial speeds therefore do
+    not incur the large distance loss of the old coarse explicit Euler step.
+    """
+    gravity_half_step = pos.new_tensor(GRAVITY) * (0.5 * dt)
+    drag_step = (drag_k / mass) * dt
+    trajectory = [pos]
+    for _ in range(steps):
+        before = vel + gravity_half_step
+        decay = drag_step * torch.linalg.vector_norm(before, dim=-1, keepdim=True)
+        # Analytic displacement during the drag substep, with its zero-drag limit.
+        factor = torch.where(decay > 1e-5, torch.log1p(decay) / decay.clamp_min(1e-5), 1.0 - decay / 2)
+        pos = pos + dt * before * factor
+        vel = before / (1.0 + decay) + gravity_half_step
+        trajectory.append(pos)
+    return torch.stack(trajectory)
+
+
+def plan_intercept(
+    pos: torch.Tensor,
+    vel: torch.Tensor,
+    root_xy: torch.Tensor,
+    root_velocity: torch.Tensor,
+    drag_k: torch.Tensor,
+    mass: float = NOMINAL_MASS,
+    *,
+    serving: torch.Tensor,
+    speed_limit: float,
+    dt: float = 0.04,
+    steps: int = 75,
+    acceleration: float = 3.0,
+    trajectory: torch.Tensor | None = None,
+) -> InterceptionPlan:
+    """Choose a contact, strike stance and deadline on the receiver's half.
+
+    All positions are court-local, with the receiver at negative x. The travel
+    envelope is a gait model with finite acceleration and a swing preparation
+    allowance. Its slack ranks contacts and estimates curriculum difficulty.
+    """
+    if trajectory is None:
+        trajectory = predict_flight(pos, vel, drag_k, mass, dt, steps)
+    samples = trajectory[1:]
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    crossings = (trajectory[:-1, :, 0] > 0.0) & (samples[..., 0] <= 0.0)
+    first_cross = crossings.to(torch.int32).argmax(dim=0)
+    before, after = trajectory[first_cross, rows], samples[first_cross, rows]
+    fraction = (before[:, 0] / (before[:, 0] - after[:, 0]).clamp_min(1e-6)).clamp(0.0, 1.0)
+    crossing = before + fraction[:, None] * (after - before)
+    net_height = 1.524 + 0.026 * (crossing[:, 1].abs() / 3.05).clamp(max=1.0)
+    net_ok = (pos[:, 0] <= 0.0) | (crossings.any(dim=0) & (crossing[:, 2] >= net_height))
+    above_floor = (trajectory[..., 2] > LANDING_HEIGHT).cummin(dim=0).values[1:]
+
+    # Front-facing swing and side-on overhead preparation are different
+    # contact geometries. The second lets the torso remain farther forward
+    # when retreating for a high clear; it needs additional preparation time.
+    height = samples[..., 2]
+    forward = (0.45 - 0.20 * (height - 1.0)).clamp(0.25, 0.55)
+    forward = torch.where(serving, 0.73, forward)
+    lateral = torch.where(serving, -0.22, torch.full_like(height, -0.20))
+    stance_front = samples[..., :2] - torch.stack((forward, lateral), dim=-1)
+    stance_overhead = samples[..., :2] - pos.new_tensor((-0.10, -0.24))
+    stance = torch.cat((stance_front, stance_overhead), dim=0)
+    stance = torch.stack(
+        (stance[..., 0].clamp(-HALF_LENGTH + 0.20, -0.30), stance[..., 1].clamp(-2.70, 2.70)), dim=-1
+    )
+    points = samples.repeat(2, 1, 1)
+    times = torch.arange(1, steps + 1, device=pos.device, dtype=pos.dtype)[:, None] * dt
+    times = times.repeat(2, 1)
+    overhead = torch.arange(2 * steps, device=pos.device)[:, None] >= steps
+    x, y, z = points.unbind(dim=-1)
+    displacement = stance - root_xy
+    travel = torch.linalg.vector_norm(displacement, dim=-1)
+    direction = displacement / travel.clamp_min(1e-6).unsqueeze(-1)
+    along = (direction * root_velocity).sum(dim=-1).clamp(-speed_limit, speed_limit)
+    available = (times - 0.10 - 0.05 * overhead).clamp_min(0.0)
+    accelerating = torch.minimum(available, (speed_limit - along) / acceleration)
+    budget = (
+        (along + 0.5 * acceleration * accelerating) * accelerating
+        + speed_limit * (available - accelerating)
+    ).clamp_min(0.0) + 0.12
+    max_height = torch.where(serving, 1.13, 1.82)
+    desired_height = torch.where(serving, 0.85, 1.35)
+    physical = (
+        net_ok
+        & above_floor.repeat(2, 1)
+        & (x <= -0.10)
+        & (x >= -HALF_LENGTH - 0.10)
+        & (y.abs() <= SINGLES_HALF_WIDTH + 0.15)
+        & (z >= 0.40)
+        & (z <= max_height)
+        & (~overhead | ((z >= 1.42) & ~serving))
+    )
+    score = (
+        6.0 * (travel - budget).clamp_min(0.0)
+        + 0.40 * travel
+        + 0.30 * (z - desired_height).abs()
+        + 0.20 * times
+        + 0.08 * overhead
+    )
+    feasible = physical & (travel <= budget)
+    candidates = torch.where(feasible.any(dim=0), feasible, physical)
+    idx = score.masked_fill(~candidates, torch.inf).argmin(dim=0)
+    valid = physical[idx, rows]
+    contact = torch.where(valid[:, None], points[idx, rows], pos)
+    goal = torch.where(valid[:, None], stance[idx, rows], root_xy)
+    zero = torch.zeros_like(travel[0])
+    return InterceptionPlan(
+        contact,
+        goal,
+        torch.where(valid, times[idx, 0], zero),
+        torch.where(valid, travel[idx, rows], zero),
+        torch.where(valid, budget[idx, rows], zero),
+        torch.where(valid, (budget - travel).masked_fill(~physical, -torch.inf).amax(dim=0), zero),
+        valid,
+    )
+
+
+
+def plan_intercept_world(pos, vel, root, root_vel, receiver, last_hitter, drag_k, trajectory=None) -> InterceptionPlan:
+    """Select the receiver and mirror the calculation back to court coordinates."""
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    sign = (1 - 2 * receiver)[:, None]
+    mirror = torch.cat((sign, sign, torch.ones_like(sign)), dim=-1)
+    plan = plan_intercept(
+        pos * mirror, vel * mirror, root[rows, receiver] * sign, root_vel[rows, receiver] * sign,
+        drag_k, serving=last_hitter < 0, speed_limit=POLICY_INTERCEPTION_SPEED,
+        trajectory=None if trajectory is None else trajectory * mirror,
+    )
+    return InterceptionPlan(
+        plan.contact * mirror, plan.stance * sign, plan.time, plan.travel, plan.budget, plan.best_slack, plan.valid
+    )
+
+
+def recovery_position(contact, valid, side: int) -> torch.Tensor:
+    """Cover the center, with a small bias toward the opponent's contact."""
+    sign = 1 - 2 * side
+    opponent_depth = (sign * contact[:, 0] - 3.35).clamp(-1.5, 1.5)
+    depth = 3.35 + 0.25 * torch.where(valid, opponent_depth, 0.0)
+    y = torch.where(valid, 0.35 * contact[:, 1], 0.0).clamp(-0.75, 0.75)
+    return torch.stack((-depth * sign, y), dim=-1)
+
+
+def interception_features(root, side, receiver, contact, stance, time, slack, valid) -> torch.Tensor:
+    """The eight added actor features in both training and submission."""
+    sign = 1 - 2 * side
+    active = (receiver == side) & valid
+    goal = torch.where(active[:, None], stance, recovery_position(contact, valid, side))
+    stance_delta = (sign * (goal - root[:, :2])).clamp(-7.0, 7.0)
+    relative = contact - root
+    delta = torch.cat((sign * relative[:, :2], relative[:, 2:]), dim=-1)
+    delta = torch.where(active[:, None], delta, 0.0)
+    timing = torch.where(active[:, None], torch.stack((time, slack.clamp(-2.0, 2.0)), dim=-1), 0.0)
+    return torch.cat((stance_delta, delta, timing, active[:, None].float()), dim=-1)
+
+
 def _flight_summary(trajectory: torch.Tensor, dt: float):
     """Net crossing, landing and flight timing of a canonical-frame flight."""
     steps = trajectory.shape[0]
     x = trajectory[:, :, 0]
-    y = trajectory[:, :, 1]
     z = trajectory[:, :, 2]
     rows = torch.arange(trajectory.shape[1], device=trajectory.device)
 
@@ -294,11 +470,15 @@ def _classify_launch(
     target_x: tuple[float, float] = TARGET_X_RANGE,
     y_limit: float = TARGET_Y_LIMIT,
     shot: ShotType | None = None,
+    rollout=None,
 ):
     """Return ``(playable, valid, landing)`` for canonical-frame launches."""
     if shot is None:
         shot = _legacy_shot((0.0, 0.0), (0.0, 0.0), LAUNCH_X_RANGE, target_x, y_limit)
-    trajectory = integrate(start, vel, drag_k, mass, dt, steps)
+    if rollout is None:
+        trajectory = integrate(start, vel, drag_k, mass, dt, steps)
+    else:
+        trajectory = rollout(start, vel, drag_k, mass, dt, steps, split=False)
     crossed, landed, z_cross, landing, cross_to_land = _flight_summary(trajectory, dt)
     playable = (
         crossed
@@ -332,6 +512,7 @@ def predict_targets(
     mass: torch.Tensor | float,
     dt: float = 0.05,
     steps: int = 60,
+    rollout=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Predicted landing and racket-height interception for free flight.
 
@@ -339,7 +520,8 @@ def predict_targets(
     drag estimate the policy observes, so reward shaping aims where the shuttle
     will actually go instead of where a nominal-drag model would put it.
     """
-    trajectory = integrate(start, vel, drag_k, mass, dt, steps)
+    trajectory = (integrate(start, vel, drag_k, mass, dt, steps) if rollout is None
+                  else rollout(start, vel, drag_k, mass, dt, steps, split=False))
     rows = torch.arange(start.shape[0], device=start.device)
     z = trajectory[:, :, 2]
 
@@ -392,6 +574,62 @@ def estimate_drag_k(
     return k_meas, valid
 
 
+def _draw_launch_candidates(n: int, shot: ShotType, device) -> tuple[torch.Tensor, torch.Tensor]:
+    yaw_limit = math.radians(shot.yaw_limit_deg)
+    start = torch.stack(
+        (
+            torch.empty(n, device=device).uniform_(*shot.launch_x),
+            torch.empty(n, device=device).uniform_(*shot.launch_y),
+            torch.empty(n, device=device).uniform_(*shot.launch_z),
+        ),
+        dim=-1,
+    )
+    speed = torch.empty(n, device=device).uniform_(*shot.speed)
+    elevation = torch.empty(n, device=device).uniform_(*shot.elevation) * math.pi / 180.0
+    yaw = torch.empty(n, device=device).uniform_(-yaw_limit, yaw_limit)
+    horizontal = speed * torch.cos(elevation)
+    vel = torch.stack(
+        (-horizontal * torch.cos(yaw), horizontal * torch.sin(yaw), speed * torch.sin(elevation)),
+        dim=-1,
+    )
+    return start, vel
+
+
+def _collect_launch_pool(
+    n: int, shot: ShotType, device, dt: float, steps: int, attempts: int = 64, rollout=None
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Collect valid launches into a shared pool instead of filling fixed slots."""
+    starts, velocities = [], []
+    drag = torch.full((n, 1), NOMINAL_DRAG_K, device=device)
+    accepted = 0
+    proposed = 0
+    for _ in range(attempts):
+        # Contract the last batch using the observed acceptance rate. Keep the
+        # sample cap identical to the legacy rejection sampler for rare shots.
+        rate = (accepted + 1) / (proposed + 1)
+        batch = min(n, max(32, math.ceil(1.25 * (n - accepted) / rate)))
+        start, vel = _draw_launch_candidates(batch, shot, device)
+        _, valid, _ = _classify_launch(start, vel, drag[:batch], NOMINAL_MASS, dt, steps, shot=shot, rollout=rollout)
+        ids = valid.nonzero(as_tuple=True)[0][: n - accepted]
+        starts.append(start[ids])
+        velocities.append(vel[ids])
+        accepted += ids.numel()
+        proposed += batch
+        if accepted == n:
+            break
+
+    if accepted == 0:
+        raise RuntimeError(f"shot {shot.name!r} found no strictly valid launch; widen the launch/target ranges")
+    start = torch.cat(starts)
+    vel = torch.cat(velocities)
+    missing = n - accepted
+    if missing:
+        pick = torch.randint(accepted, (missing,), device=device)
+        start = torch.cat((start, start[pick]))
+        vel = torch.cat((vel, vel[pick]))
+    return start, vel, missing
+
+
 def _sample_shot_canonical(
     n: int,
     shot: ShotType,
@@ -417,24 +655,8 @@ def _sample_shot_canonical(
     best_landing = torch.zeros((n, 2), device=device, dtype=dtype)
     chosen = torch.zeros(n, dtype=torch.bool, device=device)
 
-    yaw_limit = math.radians(shot.yaw_limit_deg)
     for _ in range(attempts):
-        start = torch.stack(
-            (
-                torch.empty(n, device=device).uniform_(*shot.launch_x),
-                torch.empty(n, device=device).uniform_(*shot.launch_y),
-                torch.empty(n, device=device).uniform_(*shot.launch_z),
-            ),
-            dim=-1,
-        )
-        speed = torch.empty(n, device=device).uniform_(*shot.speed)
-        elevation = torch.empty(n, device=device).uniform_(*shot.elevation) * math.pi / 180.0
-        yaw = torch.empty(n, device=device).uniform_(-yaw_limit, yaw_limit)
-        horizontal = speed * torch.cos(elevation)
-        vel = torch.stack(
-            (-horizontal * torch.cos(yaw), horizontal * torch.sin(yaw), speed * torch.sin(elevation)),
-            dim=-1,
-        )
+        start, vel = _draw_launch_candidates(n, shot, device)
         _, valid, landing = _classify_launch(
             start, vel, drag_k, mass, dt, steps, shot=shot
         )
@@ -517,7 +739,41 @@ def summarize_shots(
     }
 
 
-def _sample_pool(env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: ShotType):
+def contact_practice_starts(start, vel, dt: float = SIM_DT, rollout=None):
+    """Sample later states of existing launches at three leads to racket height.
+
+    Derive restart velocity from the semi-implicit integration's position
+    increment, which is the velocity of the same simulated flight at that step.
+    """
+    count = start.shape[0]
+    steps = round(4.0 / dt)
+    drag = start.new_full((count, 1), NOMINAL_DRAG_K)
+    if rollout is None:
+        flight = integrate(start, vel, drag, NOMINAL_MASS, dt, steps)
+    else:
+        flight = rollout(start, vel, drag, NOMINAL_MASS, dt, steps, split=False)
+    x, y, z = flight.unbind(dim=-1)
+    # A descending sample on the receiver half near a usable racket height.
+    eligible = (
+        (x[1:] < -0.10) & (x[1:] > -HALF_LENGTH) & (y[1:].abs() < SINGLES_HALF_WIDTH)
+        & (z[1:] > 0.50) & (z[1:] < 1.75) & (z[1:] < z[:-1])
+    )
+    arrival = (z[1:] - 1.25).abs().masked_fill(~eligible, torch.inf).argmin(dim=0) + 1
+    leads = torch.tensor([round(t / dt) for t in (0.25, 0.40, 0.55)], device=start.device)
+    restart = arrival[None] - leads[:, None]
+    shortened = eligible.any(dim=0) & (restart >= round(0.18 / dt))
+    restart = torch.where(shortened, restart, 0)
+    rows = torch.arange(count, device=start.device)
+    positions = flight[restart, rows]
+    velocities = (positions - flight[(restart - 1).clamp_min(0), rows]) / dt
+    velocities = torch.where(shortened[..., None], velocities, vel)
+    return positions, velocities, shortened
+
+
+def _sample_pool(
+    env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: ShotType, practice_fraction: float = 0.0
+):
+    rollout = getattr(env, "_training_flight", None)
     n = env_ids.numel()
     device = env_ids.device
     dtype = torch.float32
@@ -527,30 +783,42 @@ def _sample_pool(env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: 
         setattr(env, "_launch_pool_caches", caches)
     cache = caches.get(shot)
     if cache is None:
-        start_pool, vel_pool, landing_pool, intercept_pool, duplicate_fills = _sample_shot_canonical(
-            LAUNCH_POOL_SIZE,
-            shot,
-            device,
-            dt=SIM_DT,
-            steps=int(4.0 / SIM_DT),
-        )
+        nominal = getattr(env, "_track_drag", True) is False
+        if getattr(getattr(env, "cfg", None), "planned_interception", False):
+            start_pool, vel_pool, duplicate_fills = _collect_launch_pool(
+                LAUNCH_POOL_SIZE, shot, device, SIM_DT, int(4.0 / SIM_DT), rollout=rollout
+            )
+        else:
+            start_pool, vel_pool, _, _, duplicate_fills = _sample_shot_canonical(
+                LAUNCH_POOL_SIZE, shot, device, dt=SIM_DT, steps=int(4.0 / SIM_DT)
+            )
         if duplicate_fills:
             print(
                 f"[LAUNCH] {shot.name}: strict pool reused {duplicate_fills}/{LAUNCH_POOL_SIZE} "
                 "valid shots to avoid degraded fallbacks",
                 flush=True,
             )
-        cache = {
-            "start": start_pool,
-            "vel": vel_pool,
-            "landing": landing_pool,
-            "intercept": intercept_pool,
-        }
+        cache = {"start": start_pool, "vel": vel_pool}
+        if nominal:
+            drag_k = getattr(env, "_nominal_drag_k", NOMINAL_DRAG_K)
+            drag = start_pool.new_full((len(start_pool), 1), drag_k)
+            cache["landing"], cache["intercept"] = predict_targets(
+                start_pool, vel_pool, drag, NOMINAL_MASS, rollout=rollout
+            )
         caches[shot] = cache
 
     index = torch.randint(0, cache["start"].shape[0], (n,), device=device)
     start = cache["start"][index]
     vel = cache["vel"][index]
+    if practice_fraction > 0.0:
+        if "practice" not in cache:
+            cache["practice"] = contact_practice_starts(cache["start"], cache["vel"], rollout=rollout)
+        positions, velocities, valid = cache["practice"]
+        lead = torch.randint(valid.shape[0], (n,), device=device)
+        shortened = valid[lead, index] & (torch.rand(n, device=device) < practice_fraction)
+        start = torch.where(shortened[:, None], positions[lead, index], start)
+        vel = torch.where(shortened[:, None], velocities[lead, index], vel)
+        env.contact_practice[env_ids] = shortened
     sign = torch.where(
         receiver_side == 0,
         torch.ones_like(receiver_side, dtype=dtype),
@@ -560,14 +828,15 @@ def _sample_pool(env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: 
     # Re-predict the frozen landing/interception targets under this court's
     # online drag estimate so the shaping target matches the shuttle it is
     # actually chasing (the pool itself is sampled under nominal drag).
-    drag_estimate = getattr(env, "shuttle_drag_estimate", None)
-    if drag_estimate is None:
-        drag_k = torch.full((n, 1), NOMINAL_DRAG_K, device=device, dtype=dtype)
+    if "landing" in cache:
+        landing, intercept = cache["landing"][index], cache["intercept"][index]
     else:
-        drag_k = drag_estimate[env_ids].reshape(-1, 1).to(device=device, dtype=dtype)
-    landing, intercept = predict_targets(
-        start, vel, drag_k, float(NOMINAL_MASS), dt=0.05, steps=60
-    )
+        drag_estimate = getattr(env, "shuttle_drag_estimate", None)
+        if drag_estimate is None:
+            drag_k = torch.full((n, 1), NOMINAL_DRAG_K, device=device, dtype=dtype)
+        else:
+            drag_k = drag_estimate[env_ids].reshape(-1, 1).to(device=device, dtype=dtype)
+        landing, intercept = predict_targets(start, vel, drag_k, NOMINAL_MASS, rollout=rollout)
     start_world = torch.stack((sign * start[:, 0], sign * start[:, 1], start[:, 2]), dim=-1) + origins
     velocity_world = torch.stack((sign * vel[:, 0], sign * vel[:, 1], vel[:, 2]), dim=-1)
     # Court-local landing/interception points (no env origin), already mirrored
@@ -597,6 +866,8 @@ def sample_shot(
     env_ids: torch.Tensor,
     receiver_side: torch.Tensor,
     shot: ShotType,
+    *,
+    practice_fraction: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Draw launches of one catalog shot type for the given environments.
 
@@ -604,4 +875,4 @@ def sample_shot(
     on the environment: resets then only index the pool, which keeps the reset
     event cheap even with thousands of courts.
     """
-    return _sample_pool(env, env_ids, receiver_side, shot)
+    return _sample_pool(env, env_ids, receiver_side, shot, practice_fraction)

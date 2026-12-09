@@ -15,10 +15,17 @@ from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 
 from . import mdp
 from .badminton_scene_cfg import _COURT_CFG, DualAgentSceneCfg
-from .player_cfg import EventsCfg as Player0EventsCfg
-from .player_cfg import ObsCfg as Player0ObsCfg
+from .mdp.planned_rewards import (
+    agent_planned_first_fall,
+    agent_planned_opening,
+    agent_planned_point,
+    agent_planned_progress,
+)
+from .mdp.shuttle import SERVE_SPAWN_X, SERVE_SPAWN_Y
 from .player1_cfg import EventsCfg as Player1EventsCfg
 from .player1_cfg import ObsCfg as Player1ObsCfg
+from .player_cfg import EventsCfg as Player0EventsCfg
+from .player_cfg import ObsCfg as Player0ObsCfg
 
 STAGES = (
     "stand",
@@ -49,6 +56,8 @@ STAGES = (
     "receive",
     "coop",
     "selfplay",
+    "planned_receive",
+    "planned_match",
 )
 
 
@@ -687,6 +696,17 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
     # only the ball-machine opening.  ``receive_side`` then tracks the side on
     # turn rather than the opening receiver.
     rally_targets: bool = False
+    planned_interception: bool = False
+    planned_outcome_rewards: bool = False
+    planned_dense_rewards: bool = False
+    opponent_invariant_actor: bool = False
+    independent_feed_opponent: bool = False
+    contact_practice_fraction: float = 0.0
+    fast_training: bool = False
+    planned_reward_gamma: float = 0.995
+    interception_speed: float = 1.55
+    interception_spawn_assist: bool = False
+    opening_practice_fraction: float = 0.0
     # Official play-branch reset geometry (BadmintonLab-Game @ play,
     # player0_cfg.reset_player_0_root): x = -0.5*half_length +- 0.35 with
     # half_length = 6.7, i.e. MID-COURT -3.70..-3.00 (distance from net
@@ -3920,7 +3940,71 @@ _STAGE_PRESETS["match_serve"]["weights"].update(
 )
 
 
-def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadmintonEnvCfg:
+# Keep the proven slow opening and progressively expose both players to depth,
+# near-net and high-pace shots. Assistance moves only the receiver at reset
+# and is phased out before the final full-court level.
+_planned_levels = []
+for _source_name, _assist, _bounds, _return_gate, _speed in (
+    ("warmup_trained_feed", 0.80, ((-3.7, -3.0), (-0.35, 0.35)), 0.60, 1.25),
+    ("depth_back", 0.65, ((-4.6, -2.6), (-0.65, 0.65)), 0.55, 1.45),
+    ("net", 0.40, ((-5.0, -1.7), (-1.1, 1.1)), 0.50, 1.65),
+    ("mixed", 0.0, ((-4.2, -2.4), (-1.4, 1.4)), 0.45, 1.80),
+):
+    _level = copy.deepcopy(
+        next(level for level in _STAGE_PRESETS["hit_move"]["curriculum_plan"] if level["name"] == _source_name)
+    )
+    _level.update(
+        spawn_x=_bounds[0], spawn_y=_bounds[1], assist_fraction=_assist,
+        gate_return=_return_gate, gate_fall=0.12, interception_speed=_speed,
+    )
+    _planned_levels.append(_level)
+
+_stage = copy.deepcopy(_STAGE_PRESETS["match"])
+_stage.update(
+    planned_interception=True, interception_spawn_assist=True, legal_return_gate=True,
+    curriculum_window=8000, curriculum_plan=_planned_levels, episode=12.0,
+    replay_current=0.65, replay_previous=0.20, replay_older=0.15, process_reward_cap=2,
+)
+_stage["weights"].update(
+    alive=0.0, track=0.0, arrival=0.0, move_dir=0.0, sprint=0.0, run_speed=0.0,
+    approach=2.0, hit=1.0, contact=0.0, swing=0.0, outgoing=0.0,
+    hit_height=0.0, net_clear=0.0, lift=0.0, raise_r=0.0, diag=0.0,
+    intercept=0.0, racket_intercept=0.0, pressure=0.0, legal_return=0.0,
+    wide_return=0.0, return_net=0.0, termination=-18.0, landing=1.0,
+    win_loss=4.0, shot_fault=-6.0, plan_footwork=6.0, plan_swing=10.0,
+    plan_recovery=1.0, verified_return=14.0,
+)
+_STAGE_PRESETS["planned_receive"] = _stage
+
+_stage = copy.deepcopy(_stage)
+for _level, _serve_weight in zip(_stage["curriculum_plan"], (0.10, 0.12, 0.18, 0.25)):
+    _level.update(serve_weight=_serve_weight, serve_absolute=True, gate_serve=0.15)
+_stage.update(
+    fall_termination=False, episode=30.0, drag_randomization_scale=0.0,
+    serve_spawn_x=SERVE_SPAWN_X, serve_receiver_x=SERVE_SPAWN_X, serve_spawn_y=SERVE_SPAWN_Y,
+)
+_stage["curriculum_plan"].append({
+    "name": "course_serve",
+    "serve": True,
+    "serve_weight": 1.0,
+    "serve_absolute": True,
+    "shots": [],
+    "gate_return": 0.0,
+    "gate_fall": 0.12,
+    "gate_serve": 0.60,
+    "interception_speed": 1.80,
+})
+_stage["weights"].update(
+    win_loss=24.0, landing=5.0, plan_footwork=4.0, plan_swing=6.0, fall=-6.0, termination=0.0,
+    verified_return=7.0, serve_success=4.0, serve_legal=6.0,
+    serve_ball_velocity=15.0, serve_contact_swing=20.0,
+)
+_STAGE_PRESETS["planned_match"] = _stage
+
+
+def apply_stage(
+    cfg: DualAgentBadmintonEnvCfg, stage: str, *, planned_rewards: str = "outcome"
+) -> DualAgentBadmintonEnvCfg:
     """Apply a curriculum preset to an environment config in place.
 
     Besides the reward weights this also moves the two players to the stance the
@@ -3942,6 +4026,51 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
     cfg.passive_action_scale = float(preset.get("passive_action_scale", 0.0))
     cfg.bench_passive = bool(preset.get("bench_passive", True))
     cfg.rally_targets = bool(preset.get("rally_targets", False))
+    cfg.planned_interception = bool(preset.get("planned_interception", False))
+    cfg.planned_outcome_rewards = cfg.planned_interception and planned_rewards != "legacy"
+    cfg.planned_dense_rewards = cfg.planned_interception and planned_rewards == "dense"
+    cfg.opponent_invariant_actor = cfg.planned_interception
+    if cfg.planned_outcome_rewards:
+        # A training time cap is a terminal draw. Leave its terminal
+        # potential at zero and suppress the runner's timeout bootstrap.
+        cfg.is_finite_horizon = True
+    cfg.interception_spawn_assist = bool(preset.get("interception_spawn_assist", False))
+    outcome_terms = {
+        "planned_progress": (agent_planned_progress, 1.0),
+        "planned_point": (agent_planned_point, 24.0),
+        "planned_opening": (agent_planned_opening, 12.0),
+        "planned_first_fall": (agent_planned_first_fall, -3.0),
+    }
+    for side, (observations, rewards) in enumerate(
+        ((cfg.observations.player_0, cfg.rewards), (cfg.observations.player_1, cfg.player_1_rewards))
+    ):
+        if cfg.planned_interception:
+            asset = SceneEntityCfg(f"robot_{side}")
+            observations.interception_plan = ObsTerm(func=mdp.interception_plan_observation, params={"side": side})
+            rewards.plan_footwork = RewTerm(
+                func=mdp.agent_interception_footwork, weight=0.0, params={"side": side, "asset_cfg": asset}
+            )
+            rewards.plan_swing = RewTerm(func=mdp.agent_interception_swing, weight=0.0, params={"side": side})
+            rewards.plan_recovery = RewTerm(
+                func=mdp.agent_interception_recovery, weight=0.0, params={"side": side, "asset_cfg": asset}
+            )
+            rewards.verified_return = RewTerm(
+                func=mdp.agent_verified_return, weight=0.0,
+                params={"side": side, "placement_weight": 0.6 if stage == "planned_match" else 0.0},
+            )
+        else:
+            for group, names in (
+                (observations, ("interception_plan",)),
+                (rewards, ("plan_footwork", "plan_swing", "plan_recovery", "verified_return")),
+            ):
+                for name in names:
+                    if hasattr(group, name):
+                        delattr(group, name)
+        for name, (function, weight) in outcome_terms.items():
+            if cfg.planned_outcome_rewards:
+                setattr(rewards, name, RewTerm(func=function, weight=weight, params={"side": side}))
+            elif hasattr(rewards, name):
+                delattr(rewards, name)
     cfg.legal_return_gate = bool(preset.get("legal_return_gate", False))
     cfg.footwork_return_gate = bool(preset.get("footwork_return_gate", False))
     cfg.passive_x = float(preset.get("passive_x", cfg.passive_x))
@@ -3986,6 +4115,8 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
         preset.get("curriculum_fall", cfg.curriculum_fall_targets[0])
     )
     cfg.curriculum_window = int(preset.get("curriculum_window", cfg.curriculum_window))
+    if cfg.planned_outcome_rewards:
+        cfg.curriculum_window = 2048
     cfg.curriculum_hits_target = float(
         preset.get("curriculum_hits_target", cfg.curriculum_hits_target)
     )
@@ -4017,8 +4148,15 @@ def apply_stage(cfg: DualAgentBadmintonEnvCfg, stage: str) -> DualAgentBadminton
             f"start={level['name']} shots={[item['type'] for item in level['shots']]}",
             flush=True,
         )
+    weights = preset["weights"]
     for rewards in (cfg.rewards, cfg.player_1_rewards):
-        for name, weight in preset["weights"].items():
+        if cfg.planned_outcome_rewards:
+            weights = dict.fromkeys(
+                (name for name, term in vars(rewards).items() if isinstance(term, RewTerm) and name not in outcome_terms),
+                0.0,
+            )
+            weights.update(action_rate=-0.025, joint_limit=-0.5, racket_ground=-0.75, foot_slip=-0.05)
+        for name, weight in weights.items():
             getattr(rewards, name).weight = weight
         # Phase 1.5 terms must not leak into stages whose preset predates them:
         # stage switching keeps the previous weight unless it is reset here.

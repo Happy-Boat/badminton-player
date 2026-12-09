@@ -7,6 +7,8 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
+from .shuttle import interception_features
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -93,3 +95,15 @@ def privileged_opponent_state(
     root_lin_vel = robot.data.root_lin_vel_w
     height = robot.data.root_pos_w[:, 2:3] - env.scene.env_origins[:, 2:3]
     return torch.cat((joint_pos, joint_vel, root_lin_vel, height), dim=-1)
+
+
+
+def interception_plan_observation(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
+    """Body-relative stance, contact point, deadline, reach slack and validity."""
+    if not hasattr(env, "plan_time"):
+        return torch.zeros((env.num_envs, 8), device=env.device)
+    root = env._robots[side].data.root_pos_w - env.scene.env_origins
+    return interception_features(
+        root, side, env.next_hitter, env.plan_contact, env.plan_stance,
+        env.interception_time_left(), env.plan_slack, env.plan_valid,
+    )

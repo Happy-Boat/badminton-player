@@ -12,7 +12,8 @@ from isaaclab.sim.utils import bind_physics_material
 from isaaclab.utils.math import quat_from_euler_xyz
 from isaacsim.core.utils.stage import get_current_stage
 
-from .shuttle import SHOT_INDEX, resolve_shot, sample_launch, sample_shot
+from .practice import practice_assistance, practice_success, practice_weights
+from .shuttle import SHOT_INDEX, plan_intercept, resolve_shot, sample_launch, sample_shot
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -313,6 +314,10 @@ def reset_shuttle_for_stage(
     else:
         env_ids = env_ids.to(device=device)
     num_resets = len(env_ids)
+    assisted = getattr(env, "spawn_assistance_assigned", None)
+    if assisted is not None:
+        assisted[env_ids] = False
+        env.contact_practice[env_ids] = False
     if getattr(env.cfg, "serve_return_replay_path", None):
         if hasattr(env, "_shuttle_shot"):
             env._shuttle_shot[env_ids] = -1
@@ -412,6 +417,12 @@ def reset_shuttle_for_stage(
         curriculum = bool(getattr(env.cfg, "curriculum_enabled", False))
         if v2 and curriculum:
             level_choices = _replay_level_choices(env, len(levels), launch_rows.numel(), device, dtype)
+            practice_level = getattr(env, "_opening_practice_level", None)
+            practice_index = len(levels)
+            if practice_level is not None:
+                practice = torch.rand(level_choices.shape, device=device) < env.cfg.opening_practice_fraction
+                level_choices.masked_fill_(practice, practice_index)
+                levels = (*levels, practice_level)
             shot_of_row = torch.full(
                 (num_resets,), -1, dtype=torch.long, device=device
             )
@@ -422,6 +433,8 @@ def reset_shuttle_for_stage(
                 sub_ids = launch_ids[sub]
                 sub_receiver = receiver_launch[sub]
                 level_spec = levels[level]
+                practice = level == practice_index
+                recorded_level = -1 if practice else level
                 n_sub = int(sub_rows.numel())
                 if n_sub == 0:
                     continue
@@ -472,7 +485,7 @@ def reset_shuttle_for_stage(
                     yaw_off = float(getattr(env.cfg, "serve_yaw", 0.0))
                     yaw_spread = (
                         0.12
-                        if getattr(env.cfg, "stage", "") == "serve_rally"
+                        if getattr(env.cfg, "stage", "") in ("serve_rally", "planned_match")
                         else 0.02
                     )
                     yaw = base_yaw + side_sign * yaw_off + torch.empty(
@@ -509,7 +522,7 @@ def reset_shuttle_for_stage(
                                     robot,
                                     s_ids[side_rows],
                                 )
-                            if stage_name in ("serve_rally", "match_serve"):
+                            if stage_name in ("serve_rally", "match_serve", "planned_match"):
                                 recv_rows = receiver == side
                                 if bool(recv_rows.any()):
                                     # Evaluator geometry: the receiver waits at
@@ -611,7 +624,7 @@ def reset_shuttle_for_stage(
                     env.serve_active[s_ids] = True
                     env.serve_pending[s_ids] = True
                     env.serve_hit_legal[s_ids] = False
-                    env._shuttle_level[s_ids] = level
+                    env._shuttle_level[s_ids] = recorded_level
                     env.active_side[s_ids] = server
 
                 if bool(feed_sub.any()):
@@ -629,6 +642,11 @@ def reset_shuttle_for_stage(
                         dtype=dtype,
                     )
                     mix = mix / mix.sum().clamp(min=1e-6)
+                    if practice:
+                        shot_ids = [SHOT_INDEX[item["type"]] for item in items]
+                        success = practice_success(env._practice_counts)[shot_ids]
+                        mix = practice_weights(mix, success)
+                        assistance = practice_assistance(success)
                     shot_choices = torch.multinomial(
                         mix, int(f_rows.numel()), replacement=True
                     )
@@ -643,7 +661,8 @@ def reset_shuttle_for_stage(
                         ids = f_ids[mask]
                         receivers = f_receivers[mask]
                         start, velocity, landing, intercept = sample_shot(
-                            env, ids, receivers, spec
+                            env, ids, receivers, spec,
+                            practice_fraction=env.cfg.contact_practice_fraction if practice else 0.0,
                         )
                         root_state[rows, 7:10] = velocity
                         root_state[rows, :3] = start
@@ -708,23 +727,65 @@ def reset_shuttle_for_stage(
                                 root_x = intercept[:, 0] + (root_x - intercept[:, 0]) * scale
                                 root_y = intercept[:, 1] + (root_y - intercept[:, 1]) * scale
 
+                        if env.cfg.independent_feed_opponent:
+                            # Draw the opponent independently of the shot
+                            # and the receiver's resulting starting position.
+                            opp_x = torch.empty_like(root_x).uniform_(2.6, 4.6) * side_sign
+                            opp_y = torch.empty_like(root_y).uniform_(-1.5, 1.5)
+                            opponent_xy = torch.stack((opp_x, opp_y), dim=-1)
+                        else:
+                            opponent_xy = -torch.stack((root_x, root_y), dim=-1)
+                        assist = float(level_spec.get("assist_fraction", 0.0))
+                        if practice or (env.cfg.interception_spawn_assist and assist > 0):
+                            probability = assistance[item_index] if practice else assist
+                            if not practice and env.cfg.planned_outcome_rewards:
+                                probability = min(probability, 0.65)
+                            help_spawn = torch.rand(n_rows, device=device) < probability
+                            if practice and env.cfg.contact_practice_fraction > 0:
+                                help_spawn |= env.contact_practice[ids]
+                            selected = help_spawn.nonzero(as_tuple=True)[0]
+                            if selected.numel() > 0:
+                                assist_ids = ids[selected]
+                                mirror = side_sign[selected, None]
+                                root = torch.stack((root_x[selected], root_y[selected]), dim=-1) * mirror
+                                pos = start[selected] - env.scene.env_origins[assist_ids]
+                                vel = velocity[selected]
+                                pos = torch.cat((mirror * pos[:, :2], pos[:, 2:]), dim=-1)
+                                vel = torch.cat((mirror * vel[:, :2], vel[:, 2:]), dim=-1)
+                                drag = env.shuttle_drag_estimate[assist_ids]
+                                mass = float(env.cfg.shuttle_mass)
+                                trajectory = (env._training_flight(pos, vel, drag, mass, 0.04, 75)
+                                              if env._training_flight else None)
+                                plan = plan_intercept(
+                                    pos, vel, root, torch.zeros_like(root), drag, mass,
+                                    serving=torch.zeros_like(assist_ids, dtype=torch.bool),
+                                    speed_limit=level_spec["interception_speed"] if practice else env.cfg.interception_speed,
+                                    trajectory=trajectory,
+                                )
+                                scale = (0.75 * plan.budget / plan.travel.clamp_min(1e-6)).clamp(max=1.0)
+                                adjusted = plan.stance + scale[:, None] * (root - plan.stance)
+                                if assisted is not None:
+                                    assisted[assist_ids] = True
+                                root = torch.where(plan.valid[:, None], adjusted, root) * mirror
+                                root_x[selected], root_y[selected] = root.unbind(dim=-1)
+
                         robots = getattr(env, "_robots", None)
                         if robots is not None:
                             z = torch.full((n_rows,), 0.70, device=device, dtype=dtype)
                             for side, robot in enumerate(robots):
                                 is_recv = receivers == side
-                                px = torch.where(is_recv, root_x, -root_x)
-                                py = torch.where(is_recv, root_y, -root_y)
+                                px = torch.where(is_recv, root_x, opponent_xy[:, 0])
+                                py = torch.where(is_recv, root_y, opponent_xy[:, 1])
                                 base_yaw = 0.0 if side == 0 else math.pi
-                                yaw = torch.full(
-                                    (n_rows,), base_yaw, device=device, dtype=dtype
-                                ) + torch.empty(
-                                    n_rows, device=device, dtype=dtype
-                                ).uniform_(-0.10, 0.10)
+                                yaw_jitter = torch.empty(n_rows, device=device, dtype=dtype).uniform_(-0.10, 0.10)
+                                if env.cfg.independent_feed_opponent:
+                                    opponent_yaw = torch.empty_like(yaw_jitter).uniform_(-0.45, 0.45)
+                                    yaw_jitter = torch.where(is_recv, yaw_jitter, opponent_yaw)
+                                yaw = yaw_jitter + base_yaw
                                 _write_root_pose(robot, env, ids, px, py, z, yaw)
                         shot_of_row[rows] = SHOT_INDEX[spec.name]
                         env.active_side[ids] = receivers
-                    env._shuttle_level[f_ids] = level
+                    env._shuttle_level[f_ids] = recorded_level
             if hasattr(env, "_shuttle_shot"):
                 env._shuttle_shot[launch_ids] = shot_of_row[launch_rows]
         elif levels is not None and curriculum and len(levels) > 1:

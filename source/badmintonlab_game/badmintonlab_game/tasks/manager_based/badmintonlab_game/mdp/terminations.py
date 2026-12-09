@@ -40,6 +40,9 @@ def robot_fell(
     tilt = torch.maximum(roll.abs(), pitch.abs())
     limit = torch.deg2rad(torch.tensor(max_tilt_deg, device=tilt.device, dtype=tilt.dtype))
     fell = (height < minimum_height) | (tilt > limit)
+    if getattr(env.cfg, "planned_outcome_rewards", False) and env.cfg.stage == "planned_receive":
+        side = 0 if asset_cfg.name == "robot_0" else 1
+        return fell & (env.initial_hitter == side)
     if bool(getattr(env.cfg, "single_side", False)):
         # In a single-robot drill the passive robot is held at the default
         # pose; with no balance policy it slowly collapses.  That posture is
@@ -50,3 +53,12 @@ def robot_fell(
             side = 0 if asset_cfg.name == "robot_0" else 1
             fell = fell & (active == side)
     return fell
+
+
+
+def opening_practice_done(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """End the exercise after a verified opening, with normal rally scores intact."""
+    completed = env.opening_return | env.verified_serve
+    if env.cfg.planned_outcome_rewards and env.cfg.stage == "planned_receive":
+        return completed
+    return (env._shuttle_level < 0) & completed

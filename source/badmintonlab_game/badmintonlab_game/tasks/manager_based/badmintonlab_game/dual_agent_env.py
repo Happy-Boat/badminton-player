@@ -14,10 +14,14 @@ from isaaclab.utils.math import euler_xyz_from_quat, quat_apply_inverse
 
 from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 
+from .mdp.flight_backend import FlightRollout
+from .mdp.outgoing import outgoing_quality
+from .mdp.practice import practice_success, promotion_window_ready, update_practice_counts
 from .mdp.shuttle import (
-    SHOT_CATALOG,
     SHOT_INDEX,
     estimate_drag_k,
+    plan_intercept_world,
+    predict_flight,
     predict_targets,
     resolve_shot,
     sample_launch,
@@ -193,6 +197,20 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 ]
             self._load_curriculum_state()
             self._apply_curriculum_level(self._curriculum_levels[-1])
+            if self.cfg.planned_interception:
+                self._set_gates_from_level(self._curriculum_levels[-1])
+
+        self._opening_practice_level = None
+        if cfg.opening_practice_fraction > 0.0:
+            mixed = next(level for level in reversed(cfg.curriculum_plan) if level["shots"])
+            self._opening_practice_level = self._normalize_curriculum_level({
+                **mixed,
+                "name": "opening_practice",
+                "serve_weight": 0.35 if cfg.stage == "planned_match" else 0.0,
+                "serve_absolute": True,
+                "interception_speed": 1.25,
+            })
+            self._practice_counts = torch.zeros((2, len(SHOT_INDEX)), device=self.device)
 
         self.outgoing_eval_step = torch.full((n, 2), -1, dtype=torch.long, device=self.device)
 
@@ -258,11 +276,41 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         # within ~0.1 s of flight and is used by the observation predictor and
         # the launch-target prediction, so both agree with the actual shuttle.
         self._nominal_drag_k = float(cfg.shuttle_drag_k)
+        self._track_drag = not cfg.planned_interception or spread > 0.0
         self._drag_estimate_alpha = float(getattr(cfg, "drag_estimate_alpha", 0.2))
         self.shuttle_drag_estimate = torch.full(
             (n, 1), self._nominal_drag_k, device=self.device
         )
         self._prev_shuttle_vel_w = torch.zeros((n, 3), device=self.device)
+        if self.cfg.planned_interception:
+            shots = len(SHOT_INDEX)
+            self._curriculum_shot_counts = torch.zeros((3, shots), device=self.device)
+            self.plan_contact = torch.zeros((n, 3), device=self.device)
+            self.plan_stance = torch.zeros((n, 2), device=self.device)
+            self.plan_time = torch.zeros(n, device=self.device)
+            self.plan_slack = torch.zeros(n, device=self.device)
+            self.plan_best_slack = torch.zeros(n, device=self.device)
+            self.plan_valid = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self.plan_updated_step = torch.zeros(n, dtype=torch.long, device=self.device)
+            self.opening_reachable = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self._episode_fell = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+            self._currently_fallen = torch.zeros_like(self._episode_fell)
+            self.opening_return = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self.spawn_assistance_assigned = torch.zeros_like(self.opening_return)
+            self.contact_practice = torch.zeros_like(self.opening_return)
+            self.verified_return = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+            self.opening_return_event = torch.zeros_like(self.verified_return)
+            if cfg.planned_outcome_rewards:
+                self._planned_potential = torch.zeros((n, 2), device=self.device)
+            self.verified_serve = torch.zeros_like(self.opening_return)
+            self.verified_serve_event = torch.zeros_like(self.verified_return)
+            self.verified_pressure = torch.zeros_like(self.verified_return, dtype=torch.float32)
+            self._outgoing_pressure = torch.zeros_like(self.plan_time)
+            self.outgoing_prediction = torch.zeros_like(self.plan_time)
+            self._strike_handoff = torch.zeros_like(self.verified_pressure)
+            self._shot_crossed_net = torch.zeros_like(self.opening_return)
+            self._shot_is_return = torch.zeros_like(self.opening_return)
+        self._training_flight = FlightRollout(self.device) if cfg.fast_training else None
 
     def _apply_serve_hold_bias(self, action: torch.Tensor) -> torch.Tensor:
         """Blend the serve-ready pose into the server's action while it serves.
@@ -443,6 +491,11 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.recorder_manager.record_pre_step()
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
 
+        if self.cfg.planned_interception:
+            self.verified_return.zero_()
+            self.opening_return_event.zero_()
+            self.verified_serve_event.zero_()
+            self.verified_pressure.zero_()
         self.just_hit.zero_()
         self.rally_just_resolved.zero_()
         self.return_success_event.zero_()
@@ -460,7 +513,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self._sim_step_counter += 1
             self.action_manager.apply_action()
             if shuttle_active:
-                self._prev_shuttle_vel_w.copy_(self._shuttle.data.root_lin_vel_w)
+                if self._track_drag:
+                    self._prev_shuttle_vel_w.copy_(self._shuttle.data.root_lin_vel_w)
                 self._apply_shuttle_forces()
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
@@ -476,7 +530,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             if self.cfg.coop:
                 self._maybe_coop_return()
             self._update_rally_result()
-            self._update_drag_estimate(self._prev_shuttle_vel_w)
+            if self._track_drag:
+                self._update_drag_estimate(self._prev_shuttle_vel_w)
             self._sub_prev_pos.copy_(self._sub_curr_pos)
 
         self.episode_length_buf += 1
@@ -505,7 +560,13 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         if shuttle_active:
             self._update_hit_state()
             self._update_receive_side()
-            self._refresh_rally_targets()
+            if self.cfg.planned_interception:
+                refresh = self.just_hit.any(dim=-1)
+                if self.common_step_counter % 4 == 0:
+                    refresh |= ~self.rally_resolved
+                self._refresh_interception_plan((refresh & ~self.rally_resolved).nonzero().flatten())
+            else:
+                self._refresh_rally_targets()
             self._update_approach_state()
             self._update_approach_speed(roots_xy)
             self._update_return_history()
@@ -513,6 +574,12 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self._update_intercept()
             self.serve_wait_time += self.serve_pending.float() * float(self.step_dt)
         self.reset_buf = self.termination_manager.compute()
+        if self.cfg.planned_interception:
+            self._currently_fallen = torch.stack(
+                [self._fallen(robot, slice(None)) for robot in self._robots], dim=-1
+            )
+            self._first_fall = self._currently_fallen & ~self._episode_fell
+            self._episode_fell |= self._currently_fallen
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
         reward_0 = self.reward_manager.compute(dt=self.step_dt)
@@ -552,6 +619,12 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 "net_fault": self.net_fault[reset_ids].clone(),
                 "out_fault": self.out_fault[reset_ids].clone(),
             }
+            if self.cfg.planned_interception:
+                self.extras["serve_final"]["verified"] = self.verified_serve[reset_ids].clone()
+                self.extras["serve_final"]["opening_return"] = self.opening_return[reset_ids].clone()
+                self.extras["serve_final"]["falls"] = self._episode_fell[reset_ids].clone()
+                if self._opening_practice_level is not None:
+                    self.extras["serve_final"]["opening_practice"] = self._shuttle_level[reset_ids] < 0
             self.recorder_manager.record_pre_reset(reset_ids)
             self._reset_idx(reset_ids)
             self.recorder_manager.record_post_reset(reset_ids)
@@ -575,8 +648,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         velocity = self._shuttle.data.root_lin_vel_w
         force = -self._drag_k * torch.linalg.norm(velocity, dim=-1, keepdim=True) * velocity + self._mass * self._g_vec
         force_b = quat_apply_inverse(self._shuttle.data.root_quat_w, force)
-        self._shuttle.set_external_force_and_torque(
-            force_b.unsqueeze(1), torch.zeros_like(force_b).unsqueeze(1), is_global=False
+        self._shuttle.permanent_wrench_composer.set_forces_and_torques(
+            forces=force_b.unsqueeze(1), torques=torch.zeros_like(force_b).unsqueeze(1), is_global=False
         )
 
     def _update_drag_estimate(self, prev_vel: torch.Tensor) -> None:
@@ -595,12 +668,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self._nominal_drag_k,
         )
         update = measurable & valid
-        if bool(update.any()):
-            alpha = self._drag_estimate_alpha
-            self.shuttle_drag_estimate[update] = (
-                (1.0 - alpha) * self.shuttle_drag_estimate[update]
-                + alpha * k_measured[update]
-            )
+        alpha = self._drag_estimate_alpha
+        estimate = self.shuttle_drag_estimate
+        torch.where(update, (1.0 - alpha) * estimate + alpha * k_measured, estimate, out=estimate)
 
     def _detect_landing(self):
         """Latch the landed flag as soon as the shuttle reaches the court floor."""
@@ -622,6 +692,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self._in_contact.copy_(contacts)
         height = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
         new_contacts = self._resolve_passive_touch(new_contacts)
+        valid_hits = []
         for side in range(2):
             hit = new_contacts[:, side] & ~self.rally_resolved
             wrong_turn = hit & (self.next_hitter != side)
@@ -633,37 +704,43 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 legal_serve & self.serve_active & (self.serve_server == side)
             )
             foul = wrong_turn | high_serve
-            self.rally_winner[foul] = 1 - side
-            self.rally_loser[foul] = side
+            self.rally_winner.masked_fill_(foul, 1 - side)
+            self.rally_loser.masked_fill_(foul, side)
             self.rally_resolved |= foul
             self.rally_just_resolved |= foul
 
             valid = hit & ~self.rally_resolved
             self.just_hit[:, side] |= valid
             self.hit_count[:, side] += valid.long()
-            self.last_hitter[valid] = side
-            self.next_hitter[valid] = 1 - side
-            self.outgoing_eval_step[valid, side] = self.episode_length_buf[valid] + 1
-            if bool(valid.any()):
-                # Root-to-shuttle gap at the last pre-contact substep.  The
-                # post-contact shuttle position already contains the deflection
-                # (~0.2 m in one control step), which would overstate how far
-                # the body was.  ``_sub_prev_pos`` is the position before the
-                # substep that produced this contact.
-                origins = self.scene.env_origins
+            if self.cfg.planned_interception:
+                completed = valid & self._shot_crossed_net
+                self._mark_delivered_shot(completed, self.last_hitter)
+                self._outgoing_pressure.masked_fill_(valid, 0.0)
+                self.outgoing_prediction.masked_fill_(valid, 0.0)
+                self._shot_crossed_net &= ~valid
+                self._shot_is_return = torch.where(valid, self.last_hitter >= 0, self._shot_is_return)
+            self.last_hitter.masked_fill_(valid, side)
+            self.next_hitter.masked_fill_(valid, 1 - side)
+            outgoing_step = self.outgoing_eval_step[:, side]
+            torch.where(valid, self.episode_length_buf + 1, outgoing_step, out=outgoing_step)
+            valid_hits.append(valid)
+
+        # The dense rewards and scoring do not use the substep body-gap
+        # diagnostics. Skip the per-substep CUDA synchronization in fast training.
+        if self.cfg.fast_training:
+            return
+        # Read articulation positions only for substeps with a new hit. One
+        # host check covers both players and retains the pre-contact geometry.
+        if bool((valid_hits[0] | valid_hits[1]).any()):
+            origins = self.scene.env_origins
+            prev = self._sub_prev_pos - origins
+            for side, valid in enumerate(valid_hits):
                 root = self._robots[side].data.root_pos_w - origins
-                prev = self._sub_prev_pos - origins
                 gap = torch.linalg.norm(root[:, :2] - prev[:, :2], dim=-1)
-                self.body_gap_at_hit[:, side] = torch.where(
-                    valid, gap, self.body_gap_at_hit[:, side]
-                )
-                serve_hit = (
-                    valid
-                    & getattr(self, "serve_active", torch.zeros_like(valid))
-                    & (getattr(self, "serve_server", torch.full_like(valid.long(), -1)) == side)
-                )
-                if bool(serve_hit.any()):
-                    self.serve_contact_root_x[serve_hit] = root[serve_hit, 0]
+                contact_gap = self.body_gap_at_hit[:, side]
+                torch.where(valid, gap, contact_gap, out=contact_gap)
+                serve_hit = valid & self.serve_active & (self.serve_server == side)
+                torch.where(serve_hit, root[:, 0], self.serve_contact_root_x, out=self.serve_contact_root_x)
 
     def _resolve_passive_touch(self, new_contacts: torch.Tensor) -> torch.Tensor:
         """Award the point when the shuttle reaches the frozen partner.
@@ -698,18 +775,16 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             & (self.last_hitter == active)
             & ~self.rally_resolved
         )
-        if bool(touched.any()):
-            ids = touched.nonzero(as_tuple=False).flatten()
-            self.rally_winner[ids] = active[ids]
-            self.rally_loser[ids] = 1 - active[ids]
-            self.rally_resolved[ids] = True
-            self.rally_just_resolved[ids] = True
-            new_contacts = new_contacts & ~touched.view(-1, 1)
-            self.passive_touch_count[ids] += 1
-            self.passive_touch_event[ids] = True
-            local = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
-            self.passive_touch_legal[ids] = ~is_out_of_bounds(local, self.cfg.court)
-        return new_contacts
+        torch.where(touched, active, self.rally_winner, out=self.rally_winner)
+        torch.where(touched, 1 - active, self.rally_loser, out=self.rally_loser)
+        self.rally_resolved |= touched
+        self.rally_just_resolved |= touched
+        self.passive_touch_count += touched
+        self.passive_touch_event |= touched
+        local = self._sub_curr_pos - self.scene.env_origins
+        legal = ~is_out_of_bounds(local, self.cfg.court)
+        torch.where(touched, legal, self.passive_touch_legal, out=self.passive_touch_legal)
+        return new_contacts & ~touched[:, None]
 
     def _update_hit_state(self):
         """Advance the ready/recover state machine used by the shaping rewards."""
@@ -742,37 +817,112 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         active = ~self.rally_resolved & ~self._skip_resolution
         net_fault = is_net_fault(prev_local, local, self.cfg.court) & active
         out_fault = is_out_of_bounds(local, self.cfg.court) & active & (self.last_hitter >= 0)
+        if self.cfg.planned_interception:
+            sign = 1 - 2 * self.last_hitter
+            net = self.cfg.court.net_x
+            crossing = ((prev_local[:, 0] - net) * sign <= 0) & ((local[:, 0] - net) * sign > 0)
+            self._shot_crossed_net |= active & crossing & ~net_fault & (self.last_hitter >= 0)
         shot_fault = net_fault | out_fault
         # Opening serve: the server's first legal hit counts once the shuttle
         # crosses the net plane.  ``serve_hit_legal`` is latched in
         # ``_update_hits`` only when the contact height was <= 1.15 m.
-        for side in range(2):
-            pending = self.serve_active & (self.serve_server == side) & self.serve_pending
-            if bool(pending.any()):
-                if side == 0:
-                    crossed = (prev_local[:, 0] < 0.0) & (local[:, 0] >= 0.0)
-                else:
-                    crossed = (prev_local[:, 0] > 0.0) & (local[:, 0] <= 0.0)
-                success = pending & crossed & ~shot_fault & self.serve_hit_legal[:, side]
-                self.serve_success[success] = True
-                self.serve_success_event[success, side] = True
-                self.serve_pending[success] = False
+        prev_x, x = prev_local[:, 0], local[:, 0]
+        crossed = torch.stack(((prev_x < 0.0) & (x >= 0.0), (prev_x > 0.0) & (x <= 0.0)), dim=-1)
+        servers = torch.stack((self.serve_server == 0, self.serve_server == 1), dim=-1)
+        pending = self.serve_active & self.serve_pending & active & ~shot_fault
+        successful = pending[:, None] & servers & crossed & self.serve_hit_legal
+        self.serve_success_event |= successful
+        success = successful.any(dim=-1)
+        self.serve_success |= success
+        self.serve_pending &= ~success
         # Latch the first result: later physics substeps must not change it.
         hitter = torch.where(self.last_hitter >= 0, self.last_hitter, self.next_hitter)
         winner = torch.where(shot_fault, 1 - hitter, torch.full_like(hitter, -1))
         landed = active & self.shuttle_landed & ~shot_fault
         landing_side = (local[:, 0] >= self.cfg.court.net_x).long()
         winner = torch.where(landed, 1 - landing_side, winner)
+        if self.cfg.planned_interception:
+            valid_landing = landed & self._shot_crossed_net & (self.last_hitter == 1 - landing_side)
+            self._mark_delivered_shot(valid_landing, self.last_hitter)
         newly = active & (shot_fault | landed)
         self.net_fault |= net_fault
         self.out_fault |= out_fault
         self.landing_event |= landed
-        self.landing_local[landed] = local[landed]
-        self.rally_winner[newly] = winner[newly]
-        self.rally_loser[newly] = 1 - winner[newly]
+        torch.where(landed[:, None], local, self.landing_local, out=self.landing_local)
+        torch.where(newly, winner, self.rally_winner, out=self.rally_winner)
+        torch.where(newly, 1 - winner, self.rally_loser, out=self.rally_loser)
         self.rally_resolved |= newly
         self.rally_just_resolved |= newly
         self._skip_resolution.zero_()
+
+    def _mark_delivered_shot(self, mask: torch.Tensor, hitters: torch.Tensor) -> None:
+        """Credit a return or a serve only when the opponent plays it or it lands in."""
+        for side in (0, 1):
+            delivered = mask & (hitters == side)
+            returned = delivered & self._shot_is_return
+            self.verified_return[:, side] |= returned
+            self.verified_pressure[:, side] = torch.where(
+                returned, self._outgoing_pressure, self.verified_pressure[:, side]
+            )
+            opening = returned & (self.initial_hitter == side) & (self.hit_count[:, side] == 1)
+            self.opening_return_event[:, side] |= opening & ~self.opening_return
+            self.opening_return |= opening
+            served = delivered & ~self._shot_is_return & self.serve_hit_legal[:, side] & ~self.verified_serve
+            self.verified_serve_event[:, side] |= served
+            self.verified_serve |= served
+
+    def _refresh_interception_plan(self, ids: torch.Tensor, *, predict_outgoing: bool = True) -> None:
+        if ids.numel() == 0:
+            return
+        receiver = self.next_hitter[ids]
+        origins = self.scene.env_origins[ids]
+        root = torch.stack([robot.data.root_pos_w[ids, :2] for robot in self._robots], dim=1) - origins[:, None, :2]
+        root_velocity = torch.stack([robot.data.root_lin_vel_w[ids, :2] for robot in self._robots], dim=1)
+        pos = self._shuttle.data.root_pos_w[ids] - origins
+        vel = self._shuttle.data.root_lin_vel_w[ids]
+        drag = self.shuttle_drag_estimate[ids]
+        last_hitter = self.last_hitter[ids]
+        trajectory = None
+        if self._training_flight or (predict_outgoing and self.cfg.planned_dense_rewards):
+            rollout = self._training_flight or predict_flight
+            trajectory = rollout(pos, vel, drag, self._mass, 0.04, 75)
+        plan = plan_intercept_world(pos, vel, root, root_velocity, receiver, last_hitter, drag, trajectory)
+        if predict_outgoing and self.cfg.planned_dense_rewards:
+            actual_shot = (self.hit_count[ids].sum(dim=-1) > 0) & (last_hitter >= 0)
+            in_play = actual_shot.nonzero(as_tuple=True)[0]
+            if in_play.numel():
+                # Mirror by the current receiver, so a legal shot travels
+                # toward negative x. Reuse the interception integration.
+                active_ids = ids[in_play]
+                sign = (1 - 2 * receiver[in_play])[:, None]
+                mirror = torch.cat((sign, sign, torch.ones_like(sign)), dim=-1)
+                court = self.cfg.court
+                half_width = court.singles_half_width if court.use_singles_bounds else court.doubles_half_width
+                canonical = trajectory[:, in_play] * mirror
+                canonical[..., 0] -= court.net_x * sign[:, 0]
+                self.outgoing_prediction[active_ids] = outgoing_quality(
+                    canonical, self._shot_crossed_net[active_ids], half_length=court.half_length,
+                    half_width=half_width, net_center=court.net_center_height,
+                    net_edge=court.net_edge_height, net_half_width=court.doubles_half_width,
+                )
+        self.plan_contact[ids] = plan.contact
+        self.plan_stance[ids] = plan.stance
+        self.plan_time[ids] = plan.time
+        self.plan_slack[ids] = (plan.budget - plan.travel).clamp(-2.0, 2.0)
+        self.plan_best_slack[ids] = plan.best_slack
+        self.plan_valid[ids] = plan.valid
+        self.plan_updated_step[ids] = self.common_step_counter
+        new_shot = self.just_hit[ids].any(dim=-1)
+        pressure = ((0.45 - plan.best_slack) / 1.35).clamp(0.0, 1.0)
+        self._outgoing_pressure[ids] = torch.where(
+            new_shot, pressure, self._outgoing_pressure[ids]
+        )
+        self._intercept_target[ids] = self.plan_stance[ids]
+
+    def interception_time_left(self) -> torch.Tensor:
+        elapsed = (self.common_step_counter - self.plan_updated_step) * self.step_dt
+        return (self.plan_time - elapsed).clamp_min(0.0)
+
 
     def _update_approach_state(self) -> None:
         """Track minimum racket distance while a READY agent receives the shuttlecock."""
@@ -816,12 +966,14 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.approach_min_distance[:, side],
                 distance,
             )
-            self.approach_event_distance[completed, side] = event_distance[completed]
-            self.approach_event_height[completed, side] = self.approach_min_height[completed, side]
-            self.approach_reward_event[completed, side] = True
-            self.approach_reward_pending[completed, side] = False
-            self.approach_min_distance[completed, side] = torch.inf
-            self.approach_min_height[completed, side] = 0.0
+            distance_buf = self.approach_event_distance[:, side]
+            height_buf = self.approach_event_height[:, side]
+            torch.where(completed, event_distance, distance_buf, out=distance_buf)
+            torch.where(completed, self.approach_min_height[:, side], height_buf, out=height_buf)
+            self.approach_reward_event[:, side] |= completed
+            self.approach_reward_pending[:, side] &= ~completed
+            self.approach_min_distance[:, side].masked_fill_(completed, torch.inf)
+            self.approach_min_height[:, side].masked_fill_(completed, 0.0)
 
     def _update_receive_side(self) -> None:
         """Publish which side currently has to cover the court."""
@@ -915,12 +1067,12 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         to_target = self._intercept_target - recv_xy
         distance = torch.linalg.norm(to_target, dim=-1)
         direction = to_target / distance.clamp(min=1e-6).unsqueeze(-1)
-        speed = torch.zeros_like(distance)
-        for side in (0, 1):
-            mask = receiver == side
-            if bool(mask.any()):
-                vel = self._robots[side].data.root_lin_vel_w[:, :2]
-                speed = torch.where(mask, (vel * direction).sum(dim=-1), speed)
+        vel = torch.where(
+            (receiver == 0)[:, None],
+            self._robots[0].data.root_lin_vel_w[:, :2],
+            self._robots[1].data.root_lin_vel_w[:, :2],
+        )
+        speed = (vel * direction).sum(dim=-1).clamp_min(0.0)
         height = torch.stack(
             [robot.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2] for robot in self._robots],
             dim=1,
@@ -931,14 +1083,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             & (distance > 0.25)
             & (self.hit_count.gather(1, receiver.view(-1, 1)).squeeze(1) == 0)
         )
-        add_sum = torch.zeros((self.num_envs, 2), device=self.device)
-        add_count = torch.zeros((self.num_envs, 2), device=self.device)
-        for side in (0, 1):
-            mask = (receiver == side) & active
-            add_sum[mask, side] = speed[mask].clamp(min=0.0)
-            add_count[mask, side] = 1.0
-        self._approach_speed_sum += add_sum
-        self._approach_speed_count += add_count
+        receive = torch.stack((receiver == 0, receiver == 1), dim=-1) & active[:, None]
+        self._approach_speed_sum += torch.where(receive, speed[:, None], 0.0)
+        self._approach_speed_count += receive
 
     def _update_intercept_entry(self, roots_xy: torch.Tensor) -> None:
         """Remember when the receiver first entered the interception radius."""
@@ -947,9 +1094,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         inside = torch.linalg.norm(recv_xy - self._intercept_target, dim=-1) <= 0.8
         step = self.episode_length_buf
         for side in (0, 1):
-            mask = (receiver == side) & inside & (self._intercept_entry_step[:, side] < 0)
-            if bool(mask.any()):
-                self._intercept_entry_step[mask, side] = step[mask]
+            entry = self._intercept_entry_step[:, side]
+            mask = (receiver == side) & inside & (entry < 0)
+            torch.where(mask, step, entry, out=entry)
 
     def _update_intercept(self) -> None:
         """Latch the frame the descending shuttle crosses racket height (1.6 m)."""
@@ -1149,6 +1296,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 # samples the receiver's spawn inside this level's box and
                 # rejects a pairing whose intercept is farther than this.
                 "max_reach": float(level.get("max_reach", 0.0)),
+                "assist_fraction": float(level.get("assist_fraction", 0.0)),
+                "interception_speed": float(level.get("interception_speed", self.cfg.interception_speed)),
             }
         return {
             "speed": tuple(float(part) for part in level["speed"]),
@@ -1216,6 +1365,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         """
         if self._is_plan_level(level):
             self._apply_spawn_envelope(level)
+            self.cfg.interception_speed = level["interception_speed"]
             if level.get("shots"):
                 shot = self._plan_shot(level["shots"][0])
                 self.cfg.launch_speed_range = tuple(shot.speed)
@@ -1387,6 +1537,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int]):
         """Log episode statistics and reset all per-environment event state."""
+        episode_metrics = {}
+        simulated = self.episode_length_buf[env_ids] > 0
         episode_length = self.episode_length_buf[env_ids].float().mean()
         player_0_hits = self.hit_count[env_ids, 0].float().mean()
         player_1_hits = self.hit_count[env_ids, 1].float().mean()
@@ -1466,24 +1618,24 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             lx = land_x[landed_serve]
             ly = land_y[landed_serve]
             in_court = (lx > 0.0) & (lx <= 6.70) & (ly <= 2.59)
-            self.extras["log"]["Metrics/Serve/landing_x_mean"] = lx.mean()
+            episode_metrics["Metrics/Serve/landing_x_mean"] = lx.mean()
             # Forward travel from the official serve contact at 2.55 m from
             # the net (-0.5*half_length+0.8).  +x is already "past the net", so
             # this is the distance the shuttle covered toward the opponent.
             # Was +5.90 (stale back-line era) and reported nonsense travel.
-            self.extras["log"]["Metrics/Serve/landing_forward"] = (lx + 2.55).mean()
-            self.extras["log"]["Metrics/Serve/landing_y_mean"] = ly.mean()
-            self.extras["log"]["Metrics/Serve/landing_short_rate"] = (
+            episode_metrics["Metrics/Serve/landing_forward"] = (lx + 2.55).mean()
+            episode_metrics["Metrics/Serve/landing_y_mean"] = ly.mean()
+            episode_metrics["Metrics/Serve/landing_short_rate"] = (
                 (lx < 0.0).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_long_rate"] = (
+            episode_metrics["Metrics/Serve/landing_long_rate"] = (
                 (lx > 6.70).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_wide_rate"] = (
+            episode_metrics["Metrics/Serve/landing_wide_rate"] = (
                 ((lx > 0.0) & (ly > 2.59)).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_in_rate"] = in_court.float().mean()
-            self.extras["log"]["Metrics/Serve/landing_x_in"] = (
+            episode_metrics["Metrics/Serve/landing_in_rate"] = in_court.float().mean()
+            episode_metrics["Metrics/Serve/landing_x_in"] = (
                 lx[in_court].mean()
                 if bool(in_court.any())
                 else torch.zeros((), device=self.device)
@@ -1502,15 +1654,15 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             )
             ox = (pos[:, 0] * server_sign)[serve_out]
             oy = pos[:, 1].abs()[serve_out]
-            self.extras["log"]["Metrics/Serve/out_x_mean"] = ox.mean()
-            self.extras["log"]["Metrics/Serve/out_y_mean"] = oy.mean()
-            self.extras["log"]["Metrics/Serve/out_long_rate"] = (
+            episode_metrics["Metrics/Serve/out_x_mean"] = ox.mean()
+            episode_metrics["Metrics/Serve/out_y_mean"] = oy.mean()
+            episode_metrics["Metrics/Serve/out_long_rate"] = (
                 (ox > 6.70).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/out_wide_rate"] = (
+            episode_metrics["Metrics/Serve/out_wide_rate"] = (
                 ((ox > 0.0) & (oy > 2.59)).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/out_back_rate"] = (
+            episode_metrics["Metrics/Serve/out_back_rate"] = (
                 (ox < 0.0).float().mean()
             )
         serve_hits = serve_mask & (
@@ -1519,7 +1671,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             ).squeeze(1) > 0
         )
         if bool(serve_hits.any()):
-            self.extras["log"]["Metrics/Serve/contact_root_x"] = (
+            episode_metrics["Metrics/Serve/contact_root_x"] = (
                 self.serve_contact_root_x[env_ids][serve_hits].mean()
             )
         # Compliance ground truth.  The old ``return_history`` only asks
@@ -1557,6 +1709,31 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             & serve_mask
             & self.serve_success[env_ids]
         )
+        if self.cfg.planned_interception:
+            legal_feed = self.opening_return[env_ids] & ~serve_mask
+            legal_serve = self.verified_serve[env_ids] & serve_mask
+            episode_metrics["Metrics/Plan/opening_reachable"] = self.opening_reachable[env_ids].float().mean()
+            live_attempts = simulated & serve_mask & (self._shuttle_level[env_ids] >= 0)
+            live_serves = live_attempts & legal_serve
+            episode_metrics["Metrics/ServeRally/serve_attempts"] = live_attempts.sum()
+            episode_metrics["Metrics/ServeRally/legal_serves"] = live_serves.sum()
+            episode_metrics["Metrics/ServeRally/receiver_contacts"] = (live_serves & (receiver_hits > 0)).sum()
+            episode_metrics["Metrics/ServeRally/first_returns"] = (live_serves & self.opening_return[env_ids]).sum()
+        unassisted = ~self.spawn_assistance_assigned[env_ids] if self.cfg.planned_interception else simulated
+        if self._opening_practice_level is not None:
+            practice = simulated & (self._shuttle_level[env_ids] < 0)
+            shot = self._shuttle_shot[env_ids]
+            measured = practice & (shot >= 0)
+            if self.cfg.planned_outcome_rewards:
+                measured &= unassisted
+            update_practice_counts(self._practice_counts, shot, measured, legal_feed)
+            episode_metrics["Metrics/Practice/reset_fraction"] = practice.float().mean()
+            completed = (legal_feed | legal_serve) & practice
+            episode_metrics["Metrics/Practice/attempts_per_reset_batch"] = practice.sum()
+            episode_metrics["Metrics/Practice/completions_per_reset_batch"] = completed.sum()
+            estimated = practice_success(self._practice_counts)
+            for name, index in SHOT_INDEX.items():
+                episode_metrics[f"Metrics/Practice/{name}_estimated_return"] = estimated[index]
         self.legal_return[env_ids] = legal_feed
         self.legal_serve[env_ids] = legal_serve
         non_serve = ~serve_mask
@@ -1581,13 +1758,13 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 serve_rows = env_ids[rows[valid]]
                 server_valid = server[valid]
                 serve_hit = self.hit_count[serve_rows, server_valid] > 0
-                self.extras["log"]["Metrics/Serve/server_hit_rate"] = serve_hit.float().mean()
+                episode_metrics["Metrics/Serve/server_hit_rate"] = serve_hit.float().mean()
                 pair_distance = self.approach_event_distance[serve_rows, server_valid]
                 pair_height = self.approach_event_height[serve_rows, server_valid]
                 known = pair_distance > 0.0
                 if bool(known.any()):
-                    self.extras["log"]["Metrics/Serve/server_racket_dist"] = pair_distance[known].mean()
-                    self.extras["log"]["Metrics/Serve/server_contact_height"] = pair_height[
+                    episode_metrics["Metrics/Serve/server_racket_dist"] = pair_distance[known].mean()
+                    episode_metrics["Metrics/Serve/server_contact_height"] = pair_height[
                         known
                     ].mean()
         if self.cfg.curriculum_enabled and self._curriculum_levels:
@@ -1613,12 +1790,29 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                     rows = env_ids[active_now == side]
                     if rows.numel() > 0:
                         fell[active_now == side] = self._fallen(robot, rows)
+            elif self.cfg.planned_interception:
+                episode_fell = self._episode_fell[env_ids]
+                if self.cfg.planned_outcome_rewards and self.cfg.stage == "planned_receive":
+                    fell = episode_fell.gather(1, receiver[:, None]).squeeze(1)
+                else:
+                    fell = episode_fell.any(dim=-1)
             else:
                 fell = self._fallen(self._robots[0], env_ids) | self._fallen(
                     self._robots[1], env_ids
                 )
             current_level = len(self._curriculum_levels) - 1
-            current_mask = self._shuttle_level[env_ids] == current_level
+            current_mask = simulated & (self._shuttle_level[env_ids] == current_level)
+            if self.cfg.planned_outcome_rewards:
+                current_mask &= unassisted
+                eligible = simulated & non_serve & (self._shuttle_level[env_ids] >= 0) & unassisted
+                episode_metrics["Metrics/Plan/unassisted_returns"] = (eligible & legal_feed).sum()
+                episode_metrics["Metrics/Plan/unassisted_opportunities"] = eligible.sum()
+                contacts = eligible & (receiver_hits > 0)
+                reachable = eligible & self.opening_reachable[env_ids]
+                episode_metrics["Metrics/Plan/unassisted_contacts"] = contacts.sum()
+                episode_metrics["Metrics/Plan/unassisted_reachable"] = reachable.sum()
+                episode_metrics["Metrics/Plan/unassisted_reachable_contacts"] = (reachable & contacts).sum()
+                episode_metrics["Metrics/Plan/contact_practice_fraction"] = self.contact_practice[env_ids].float().mean()
             n_current = int(current_mask.sum())
             if n_current > 0:
                 feed_current = current_mask & non_serve
@@ -1638,7 +1832,25 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                         serve_rate_arr[serve_current].sum()
                     )
                     self._curriculum_serve_count += n_serve_current
-            if self._curriculum_episodes >= self.cfg.curriculum_window:
+            if self.cfg.planned_interception:
+                shot = self._shuttle_shot[env_ids]
+                eligible = current_mask & non_serve & (shot >= 0)
+                indicators = torch.stack((eligible, eligible & legal_feed, eligible & fell)).float()
+                self._curriculum_shot_counts.scatter_add_(
+                    1, shot.clamp_min(0).unsqueeze(0).expand_as(indicators), indicators
+                )
+            check_window = self._curriculum_episodes >= self.cfg.curriculum_window
+            expected = []
+            if check_window and self.cfg.planned_interception:
+                expected = [SHOT_INDEX[item["type"]] for item in self._curriculum_levels[-1]["shots"]
+                            if item["weight"] > 0.0]
+            if check_window and self.cfg.planned_outcome_rewards:
+                check_window = promotion_window_ready(
+                    self._curriculum_episodes, self.cfg.curriculum_window,
+                    self._curriculum_shot_counts[0, expected], self._curriculum_serve_count,
+                    self.cfg.curriculum_serve_target > 0.0,
+                )
+            if check_window:
                 ret = self._curriculum_return_sum / max(self._curriculum_return_count, 1)
                 fall_rate = self._curriculum_fall_count / max(self._curriculum_episodes, 1)
                 serve_rate = self._curriculum_serve_sum / max(self._curriculum_serve_count, 1)
@@ -1651,8 +1863,20 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                     self.cfg.curriculum_hits_target <= 0.0
                     or hits_per_rally >= self.cfg.curriculum_hits_target
                 )
+                shots_ok = True
+                if self.cfg.planned_interception:
+                    count, successes, falls = self._curriculum_shot_counts
+                    rates = successes / count.clamp_min(1)
+                    fall_rates = falls / count.clamp_min(1)
+                    shots_ok = bool(
+                        ((count[expected] >= 128)
+                         & (rates[expected] >= 0.55 * self.cfg.curriculum_return_target)
+                         & (fall_rates[expected] <= 1.5 * self.cfg.curriculum_fall_target)).all()
+                    )
+                    self._curriculum_shot_counts.zero_()
                 if (
                     ret >= self.cfg.curriculum_return_target
+                    and shots_ok
                     and fall_rate <= self.cfg.curriculum_fall_target
                     and serve_ok
                     and hits_ok
@@ -1680,31 +1904,33 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             # returned or is causing falls, independent of the level counters.
             shot_ids = self._shuttle_shot[env_ids]
             for shot, shot_id in SHOT_INDEX.items():
-                mask = shot_ids == shot_id
+                mask = (shot_ids == shot_id) & (self._shuttle_level[env_ids] >= 0)
+                if self.cfg.planned_outcome_rewards:
+                    mask &= unassisted
                 if bool(mask.any()):
-                    self.extras["log"][f"Metrics/Feed/{shot}_return"] = rate[mask].mean()
-                    self.extras["log"][f"Metrics/Feed/{shot}_fall"] = fell[mask].float().mean()
+                    episode_metrics[f"Metrics/Feed/{shot}_return"] = rate[mask].mean()
+                    episode_metrics[f"Metrics/Feed/{shot}_fall"] = fell[mask].float().mean()
         # Phase 1.5 footwork ground truth, logged before the reset clears it.
         recv_col = recv_side.view(-1, 1)
         recv_hits = self.hit_count[env_ids].gather(1, recv_col).squeeze(1) > 0
         recv_gap = self.body_gap_at_hit[env_ids].gather(1, recv_col).squeeze(1)
         known_gap = recv_hits & (recv_gap < 9.0)
         if bool(known_gap.any()):
-            self.extras["log"]["Metrics/Rally/body_gap_at_contact"] = recv_gap[known_gap].mean()
+            episode_metrics["Metrics/Rally/body_gap_at_contact"] = recv_gap[known_gap].mean()
         contact_height = self.approach_event_height[env_ids].gather(1, recv_col).squeeze(1)
         known_height = recv_hits & (contact_height > 0.0)
         if bool(known_height.any()):
-            self.extras["log"]["Metrics/Rally/contact_height"] = contact_height[known_height].mean()
+            episode_metrics["Metrics/Rally/contact_height"] = contact_height[known_height].mean()
         fired = self.intercept_fired[env_ids]
         if bool(fired.any()):
-            self.extras["log"]["Metrics/Rally/intercept_lead"] = self.intercept_lead[env_ids][
+            episode_metrics["Metrics/Rally/intercept_lead"] = self.intercept_lead[env_ids][
                 fired
             ].mean()
         speed_count = self._approach_speed_count[env_ids].gather(1, recv_col).squeeze(1)
         speed_sum = self._approach_speed_sum[env_ids].gather(1, recv_col).squeeze(1)
         has_speed = speed_count > 0
         if bool(has_speed.any()):
-            self.extras["log"]["Metrics/Rally/approach_speed"] = (
+            episode_metrics["Metrics/Rally/approach_speed"] = (
                 speed_sum[has_speed] / speed_count[has_speed]
             ).mean()
         path_len = self._path_length[env_ids].gather(1, recv_col).squeeze(1)
@@ -1714,10 +1940,11 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         net_travel = torch.linalg.norm(recv_xy - start_xy, dim=-1)
         moving = path_len > 0.1
         if bool(moving.any()):
-            self.extras["log"]["Metrics/Rally/travel_efficiency"] = (
+            episode_metrics["Metrics/Rally/travel_efficiency"] = (
                 net_travel[moving] / path_len[moving]
             ).clamp(max=2.0).mean()
         super()._reset_idx(env_ids)
+        self.extras["log"].update(episode_metrics)
         if getattr(self.cfg, "serve_return_replay_path", None):
             server = self.serve_server[env_ids].clone()
             receiver = 1 - server
@@ -1918,3 +2145,18 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self.active_side[env_ids] = receiver
             self.return_opportunity_pending[env_ids] = False
             self.return_opportunity_pending[env_ids, receiver] = True
+        if self.cfg.planned_interception:
+            self.receive_side[env_ids] = self.next_hitter[env_ids]
+            self.opening_return[env_ids] = False
+            if self.cfg.planned_outcome_rewards:
+                self._planned_potential[env_ids] = 0.0
+            self._episode_fell[env_ids] = False
+            self._currently_fallen[env_ids] = False
+            self.verified_serve[env_ids] = False
+            self._outgoing_pressure[env_ids] = 0.0
+            self.outgoing_prediction[env_ids] = 0.0
+            self._strike_handoff[env_ids] = 0.0
+            self._shot_crossed_net[env_ids] = False
+            self._shot_is_return[env_ids] = False
+            self._refresh_interception_plan(env_ids, predict_outgoing=False)
+            self.opening_reachable[env_ids] = self.plan_valid[env_ids] & (self.plan_slack[env_ids] >= 0)

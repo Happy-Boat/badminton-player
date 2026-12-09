@@ -5,17 +5,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from isaaclab.assets import Articulation, RigidObject
-from isaaclab.sensors import ContactSensor
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import ContactSensor
 from isaaclab.utils.math import euler_xyz_from_quat, quat_apply, wrap_to_pi
 
+from .shuttle import recovery_position
 from .terminations import robot_fell
 
 if TYPE_CHECKING:
@@ -902,6 +901,8 @@ def agent_serve_ball_velocity(
         getattr(env, "serve_server", torch.full_like(env.rally_resolved.long(), -1)) == side
     )
     hit = env.hit_count[:, side] > 0
+    if env.cfg.planned_interception:
+        hit &= env.hit_count[:, side] == 1
     since = env.episode_length_buf - env.outgoing_eval_step[:, side]
     active = (
         (~env.rally_resolved)
@@ -1473,6 +1474,9 @@ def agent_serve_legal(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
     """
     if not bool(getattr(env.cfg, "shuttle_active", False)):
         return torch.zeros(env.num_envs, device=env.device)
+    verified = getattr(env, "verified_serve_event", None)
+    if verified is not None:
+        return verified[:, side] * _event_scale(env)
     serve = getattr(env, "serve_active", torch.zeros_like(env.landing_event))
     server = getattr(env, "serve_server", torch.full_like(env.initial_hitter, -1))
     success = getattr(env, "serve_success", torch.zeros_like(serve))
@@ -1997,3 +2001,54 @@ def agent_serve_center(
     )
     quality = (1.0 - horizontal / max(float(radius), 1e-6)).clamp(min=0.0, max=1.0)
     return torch.where(active, quality, torch.zeros_like(quality))
+
+
+
+def agent_interception_footwork(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, side: int) -> torch.Tensor:
+    """Track arrival velocity, braking into the stance as the racket prepares."""
+    robot = env.scene[asset_cfg.name]
+    delta = env.plan_stance - (robot.data.root_pos_w - env.scene.env_origins)[:, :2]
+    scale = env.interception_time_left().clamp_min(0.15).unsqueeze(-1)
+    desired = delta / scale
+    speed = torch.linalg.vector_norm(desired, dim=-1, keepdim=True)
+    desired *= env.cfg.interception_speed / speed.clamp_min(env.cfg.interception_speed)
+    error = (robot.data.root_lin_vel_w[:, :2] - desired).square().sum(dim=-1)
+    receive = (env.next_hitter == side) & env.plan_valid & ~env.rally_resolved
+    return torch.exp(-1.5 * error) * receive
+
+
+def agent_interception_swing(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
+    """Bring the sweet spot through the planned contact near its deadline."""
+    robot = env._robots[side]
+    racket = env._sweet_spot_ids[side]
+    pos = robot.data.body_pos_w[:, racket] - env.scene.env_origins
+    time = env.interception_time_left()
+    error = (pos - env.plan_contact).square().sum(dim=-1)
+    forward_speed = (1 - 2 * side) * robot.data.body_lin_vel_w[:, racket, 0]
+    receive = (env.next_hitter == side) & env.plan_valid & ~env.rally_resolved
+    position_quality = torch.exp(-error / 0.14)
+    timing = torch.exp(-time.square() / 0.035)
+    swing = (forward_speed / 2.0).clamp(0.0, 1.0)
+    return receive * timing * position_quality * (0.65 + 0.35 * swing)
+
+
+def agent_interception_recovery(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, side: int) -> torch.Tensor:
+    """Recover court coverage while the opponent is on turn."""
+    robot = env.scene[asset_cfg.name]
+    recovery_plan = env.plan_valid
+    if env.cfg.opponent_invariant_actor:
+        recovery_plan = torch.zeros_like(recovery_plan)
+    goal = recovery_position(env.plan_contact, recovery_plan, side)
+    delta = goal - (robot.data.root_pos_w - env.scene.env_origins)[:, :2]
+    desired = delta / 0.6
+    speed = torch.linalg.vector_norm(desired, dim=-1, keepdim=True)
+    desired /= speed.clamp_min(1.0)
+    error = (robot.data.root_lin_vel_w[:, :2] - desired).square().sum(dim=-1)
+    recover = (env.next_hitter != side) & ~env.rally_resolved
+    return torch.exp(-2.0 * error) * recover
+
+
+def agent_verified_return(env: ManagerBasedRLEnv, side: int, placement_weight: float = 0.0) -> torch.Tensor:
+    """Credit a completed return and price placement by the opponent's reach margin."""
+    quality = 1.0 + placement_weight * env.verified_pressure[:, side]
+    return quality * env.verified_return[:, side] * _hit_budget_mask(env, side, 0) * _event_scale(env)

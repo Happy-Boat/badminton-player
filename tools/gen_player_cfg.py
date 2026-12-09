@@ -10,6 +10,8 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
+import ast
 from pathlib import Path
 
 PACKAGE_DIR = (
@@ -171,67 +173,77 @@ def racket_state(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tenso
     )
 
 
+def _predict_shuttle_features(
+    position: torch.Tensor, velocity: torch.Tensor, drag_k: torch.Tensor, rollout=None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Roll out in court coordinates once and compute both crossing directions."""
+    dt = 0.05
+    if rollout is not None:
+        trajectory = rollout(position, velocity, drag_k, _NOMINAL_MASS, dt, 60, split=False)
+    else:
+        gravity = position.new_tensor((0.0, 0.0, _GRAVITY_Z))
+        trajectory = [position]
+        p, v = position, velocity
+        for _ in range(60):
+            speed = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
+            v = v + dt * (-(drag_k / _NOMINAL_MASS) * speed * v + gravity)
+            p = p + dt * v
+            trajectory.append(p)
+        trajectory = torch.stack(trajectory)
+
+    rows = torch.arange(position.shape[0], device=position.device)
+    z = trajectory[..., 2]
+    landed = z <= 0.03
+    first_land = landed.float().argmax(dim=0)
+    first_land = torch.where(landed.any(dim=0), first_land, trajectory.shape[0] - 1)
+    landing_xy = trajectory[first_land, rows, :2].clamp(-10.0, 10.0)
+
+    below = z <= 1.1
+    time_below = (below.float().argmax(dim=0) * dt) * below.any(dim=0)
+    x = trajectory[..., 0]
+    crossings = torch.stack(((x[:-1] > 0.0) & (x[1:] <= 0.0), (x[:-1] < 0.0) & (x[1:] >= 0.0)), dim=-1)
+    times_cross = ((crossings.float().argmax(dim=0) + 1) * dt) * crossings.any(dim=0)
+    future = trajectory[[3, 6, 9]].transpose(0, 1).clamp(-20.0, 20.0)
+    return future, landing_xy, time_below, times_cross
+
+
 def shuttle_prediction(
     env: ManagerBasedEnv,
     asset_cfg: SceneEntityCfg,
     shuttle_cfg: SceneEntityCfg,
 ) -> torch.Tensor:
-    """Free-flight prediction under this court's online drag estimate.
-
-    Outputs three future positions (0.15/0.30/0.45 s), the predicted landing
-    point, and two times (to 1.1 m height and to the net plane).  The drag
-    coefficient is estimated online per court from free-flight velocity
-    changes, so the feature follows the randomized shuttle instead of a fixed
-    nominal model.  Falls back to the nominal coefficient before the first
-    measurable flight.
-    """
+    """Three future positions, the landing point, and two times in the player's frame."""
     sign = _self_sign(env, asset_cfg).unsqueeze(-1)
-    shuttle: RigidObject = env.scene[shuttle_cfg.name]
-    local = shuttle.data.root_pos_w - env.scene.env_origins
-    position = torch.cat((sign * local[:, :2], local[:, 2:3]), dim=-1)
-    velocity = shuttle.data.root_lin_vel_w
-    velocity = torch.cat((sign * velocity[:, :2], velocity[:, 2:3]), dim=-1)
-
-    num_envs = position.shape[0]
-    device, dtype = position.device, position.dtype
-    gravity = torch.tensor((0.0, 0.0, _GRAVITY_Z), device=device, dtype=dtype)
-    drag_k = getattr(env, "shuttle_drag_estimate", None)
-    if drag_k is None:
-        drag_k = torch.full((num_envs, 1), _NOMINAL_DRAG_K, device=device, dtype=dtype)
+    tick = getattr(env, "_sim_step_counter", None)
+    key = (tick, shuttle_cfg.name)
+    cached = getattr(env, "_paired_shuttle_prediction", None)
+    if tick is not None and cached is not None and cached[0] == key and cached[1] != asset_cfg.name:
+        features = cached[2]
+        # Consume the pair. A second observation pass at the same tick may
+        # follow a manual reset, including a reset with a different receiver.
+        env._paired_shuttle_prediction = None
     else:
-        drag_k = drag_k.reshape(-1, 1).to(device=device, dtype=dtype)
-    dt = 0.05
-    steps = 60
-    trajectory = [position]
-    p, v = position, velocity
-    for _ in range(steps):
-        speed = torch.linalg.norm(v, dim=-1, keepdim=True)
-        v = v + dt * (-(drag_k / _NOMINAL_MASS) * speed * v + gravity)
-        p = p + dt * v
-        trajectory.append(p)
-    trajectory = torch.stack(trajectory, dim=0)  # (37, N, 3)
+        shuttle: RigidObject = env.scene[shuttle_cfg.name]
+        position = shuttle.data.root_pos_w - env.scene.env_origins
+        velocity = shuttle.data.root_lin_vel_w
+        drag_k = getattr(env, "shuttle_drag_estimate", None)
+        if drag_k is None:
+            drag_k = position.new_full((position.shape[0], 1), _NOMINAL_DRAG_K)
+        else:
+            drag_k = drag_k.reshape(-1, 1).to(position)
+        rollout = getattr(env, "_training_flight", None)
+        if rollout is None:
+            features = _predict_shuttle_features(position, velocity, drag_k)
+        else:
+            features = _predict_shuttle_features(position, velocity, drag_k, rollout)
+        if tick is not None:
+            env._paired_shuttle_prediction = (key, asset_cfg.name, features)
 
-    future = trajectory[[3, 6, 9]].permute(1, 0, 2).reshape(num_envs, 9)
-    future = torch.clamp(future, -20.0, 20.0)
-
-    rows = torch.arange(num_envs, device=device)
-    z = trajectory[:, :, 2]
-    x = trajectory[:, :, 0]
-    landed = z <= 0.03
-    has_landed = landed.any(dim=0)
-    first_land = landed.float().argmax(dim=0)
-    landing = trajectory[first_land, rows]
-    landing = torch.where(has_landed.unsqueeze(-1), landing, trajectory[-1])
-    landing_xy = torch.clamp(landing[:, :2], -10.0, 10.0)
-
-    below = z <= 1.1
-    has_below = below.any(dim=0)
-    time_below = (below.float().argmax(dim=0) * dt) * has_below.float()
-    crossing = (x[:-1] > 0.0) & (x[1:] <= 0.0)
-    has_cross = crossing.any(dim=0)
-    time_cross = ((crossing.float().argmax(dim=0) + 1) * dt) * has_cross.float()
-    times = torch.stack((time_below, time_cross), dim=-1)
-    return torch.cat((future, landing_xy, times), dim=-1)
+    future, landing_xy, time_below, times_cross = features
+    mirror = torch.cat((sign, sign, torch.ones_like(sign)), dim=-1)
+    future = (future * mirror[:, None]).reshape(sign.shape[0], 9)
+    time_cross = torch.where(sign[:, 0] > 0, times_cross[:, 0], times_cross[:, 1])
+    return torch.cat((future, landing_xy * sign, time_below[:, None], time_cross[:, None]), dim=-1)
 
 
 def match_flags(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
@@ -289,6 +301,7 @@ def reset_serve_ready_arm(
     skill is evaluated exactly as it was trained; the play harness has no
     ``stage`` attribute and always serves, so it gets the pose.
     """
+    env._paired_shuttle_prediction = None
     stage = getattr(env.cfg, "stage", "play")
     if stage not in ("serve_rally", "play"):
         return
@@ -388,7 +401,89 @@ class ObsCfg(ObsGroup):
 '''
 
 
-def render(side: int) -> str:
+PLANNED_OBSERVATION = """
+
+
+def interception_plan_observation(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg, side: int) -> torch.Tensor:
+    # Managers call observation functions once before the game initializes.
+    if not hasattr(env, "next_hitter"):
+        return torch.zeros((env.num_envs, 8), device=env.device)
+    origins = env.scene.env_origins
+    robot = env.scene[asset_cfg.name]
+    tick = env._sim_step_counter // env.cfg.decimation
+    state = getattr(env, "_student_interception_plan", None)
+    if state is None:
+        state = {
+            "tick": -1,
+            "stamp": torch.zeros_like(env.next_hitter),
+            "contact": torch.zeros_like(origins),
+            "stance": torch.zeros_like(origins[:, :2]),
+            "time": torch.zeros_like(origins[:, 0]),
+            "slack": torch.zeros_like(origins[:, 0]),
+            "valid": torch.zeros_like(env.next_hitter, dtype=torch.bool),
+        }
+        env._student_interception_plan = state
+    if state["tick"] != tick:
+        shuttle = env.scene["shuttle"]
+        velocity = shuttle.data.root_lin_vel_w
+        if tick % 4 == 0 or state["tick"] < 0:
+            ids = torch.arange(env.num_envs, device=env.device)
+        else:
+            dropped = (env.last_hitter < 0) & (velocity.square().sum(dim=-1) < 1e-8)
+            ids = (env.just_hit.any(dim=-1) | dropped).nonzero(as_tuple=False).flatten()
+        if ids.numel() > 0:
+            robots = (env.scene["robot_0"], env.scene["robot_1"])
+            root = torch.stack([body.data.root_pos_w[ids, :2] for body in robots], dim=1) - origins[ids, None, :2]
+            root_vel = torch.stack([body.data.root_lin_vel_w[ids, :2] for body in robots], dim=1)
+            drag = velocity.new_full((len(ids), 1), NOMINAL_DRAG_K)
+            plan = plan_intercept_world(
+                shuttle.data.root_pos_w[ids] - origins[ids], velocity[ids], root, root_vel,
+                env.next_hitter[ids], env.last_hitter[ids], drag,
+            )
+            state["stamp"][ids] = tick
+            state["contact"][ids] = plan.contact
+            state["stance"][ids] = plan.stance
+            state["time"][ids] = plan.time
+            state["slack"][ids] = plan.budget - plan.travel
+            state["valid"][ids] = plan.valid
+        state["tick"] = tick
+    time = (state["time"] - (tick - state["stamp"]) * env.step_dt).clamp_min(0.0)
+    return interception_features(
+        robot.data.root_pos_w - origins, side, env.next_hitter, state["contact"],
+        state["stance"], time, state["slack"], state["valid"],
+    )
+"""
+
+PLANNED_TERM = """
+    interception_plan = ObsTerm(
+        func=interception_plan_observation, params={{"asset_cfg": SceneEntityCfg("robot_{side}"), "side": {side}}}
+    )
+"""
+
+
+def portable_interception() -> str:
+    """Embed the same Torch-only geometry in the self-contained submission."""
+    source = (PACKAGE_DIR / "mdp" / "shuttle.py").read_text(encoding="utf-8")
+    constants = {
+        "NOMINAL_DRAG_K", "NOMINAL_MASS", "GRAVITY", "LANDING_HEIGHT", "HALF_LENGTH",
+        "SINGLES_HALF_WIDTH", "POLICY_INTERCEPTION_SPEED", "SERVE_SPAWN_X", "SERVE_SPAWN_Y",
+    }
+    functions = {
+        "InterceptionPlan", "predict_flight", "plan_intercept", "plan_intercept_world",
+        "recovery_position", "interception_features",
+    }
+    snippets = ["from typing import NamedTuple"]
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in constants for target in node.targets
+        ):
+            snippets.append(ast.get_source_segment(source, node))
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in functions:
+            snippets.append(ast.get_source_segment(source, node))
+    return "\n\n" + "\n\n".join(snippets) + PLANNED_OBSERVATION
+
+
+def render(side: int, *, planned: bool = False) -> str:
     if side == 0:
         x_range = "(-0.5 * _COURT_CFG.half_length - 0.35, -0.5 * _COURT_CFG.half_length + 0.35)"
         yaw_range = "(-0.12, 0.12)"
@@ -397,17 +492,35 @@ def render(side: int) -> str:
         x_range = "(0.5 * _COURT_CFG.half_length - 0.35, 0.5 * _COURT_CFG.half_length + 0.35)"
         yaw_range = "(math.pi - 0.12, math.pi + 0.12)"
         y_range = "_ROBOT_RESET_Y_RANGE_OPP"
+    if planned:
+        x_range = "(-SERVE_SPAWN_X[1], -SERVE_SPAWN_X[0])" if side == 0 else "SERVE_SPAWN_X"
+        y_range = "SERVE_SPAWN_Y" if side == 0 else "(-SERVE_SPAWN_Y[1], -SERVE_SPAWN_Y[0])"
     fmt = {"side": side, "opp": 1 - side, "x_range": x_range, "yaw_range": yaw_range, "y_range": y_range}
-    return HEADER.format(**fmt) + FUNCTIONS + EVENTS.format(**fmt) + OBS.format(**fmt)
+    observations = OBS
+    extra = ""
+    if planned:
+        extra = portable_interception()
+        observations = observations.replace("    def __post_init__(self):", PLANNED_TERM + "\n    def __post_init__(self):")
+    header = HEADER.format(**fmt)
+    if side == 0:
+        header = header.replace("import math\n", "")
+    return header + FUNCTIONS + extra + EVENTS.format(**fmt) + observations.format(**fmt)
 
 
 def main() -> None:
-    player0 = PACKAGE_DIR / "player_cfg.py"
-    player1 = PACKAGE_DIR / "player1_cfg.py"
-    player0.write_text(render(0), encoding="utf-8")
-    player1.write_text(render(1), encoding="utf-8")
-    print(f"wrote {player0}")
-    print(f"wrote {player1}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--planned", action="store_true", help="Include the eight planned interception features.")
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if args.planned and args.output_dir is None:
+        parser.error("--planned requires --output-dir for the submission files")
+    output = args.output_dir or PACKAGE_DIR
+    output.mkdir(parents=True, exist_ok=True)
+    for side, name in enumerate(("player_cfg.py", "player1_cfg.py")):
+        path = output / name
+        path.write_text(render(side, planned=args.planned), encoding="utf-8")
+        print(f"wrote {path}")
+
 
 
 if __name__ == "__main__":
