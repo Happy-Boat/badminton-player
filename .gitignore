@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+logs/
+outputs/
+wandb/
+tmp/
+*.pt
+*.onnx
+# 发布的最终权重与可评测策略（其余 *.pt 仍忽略）
+!weights/
+!weights/*.pt
+# 训练/评测视频体积大，只留在本地
+artifacts/*.mp4
+.idea/
+.vscode/
+.DS_Store
