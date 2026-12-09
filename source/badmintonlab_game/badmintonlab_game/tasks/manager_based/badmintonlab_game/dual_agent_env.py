@@ -14,6 +14,7 @@ from isaaclab.utils.math import euler_xyz_from_quat, quat_apply_inverse
 
 from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 
+from .mdp.practice import practice_success, update_practice_counts
 from .mdp.shuttle import (
     SHOT_INDEX,
     estimate_drag_k,
@@ -195,6 +196,18 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self._apply_curriculum_level(self._curriculum_levels[-1])
             if self.cfg.planned_interception:
                 self._set_gates_from_level(self._curriculum_levels[-1])
+
+        self._opening_practice_level = None
+        if cfg.opening_practice_fraction > 0.0:
+            mixed = next(level for level in reversed(cfg.curriculum_plan) if level["shots"])
+            self._opening_practice_level = self._normalize_curriculum_level({
+                **mixed,
+                "name": "opening_practice",
+                "serve_weight": 0.35 if cfg.stage == "planned_match" else 0.0,
+                "serve_absolute": True,
+                "interception_speed": 1.25,
+            })
+            self._practice_counts = torch.zeros((2, len(SHOT_INDEX)), device=self.device)
 
         self.outgoing_eval_step = torch.full((n, 2), -1, dtype=torch.long, device=self.device)
 
@@ -594,6 +607,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.extras["serve_final"]["verified"] = self.verified_serve[reset_ids].clone()
                 self.extras["serve_final"]["opening_return"] = self.opening_return[reset_ids].clone()
                 self.extras["serve_final"]["falls"] = self._episode_fell[reset_ids].clone()
+                if self._opening_practice_level is not None:
+                    self.extras["serve_final"]["opening_practice"] = self._shuttle_level[reset_ids] < 0
             self.recorder_manager.record_pre_reset(reset_ids)
             self._reset_idx(reset_ids)
             self.recorder_manager.record_post_reset(reset_ids)
@@ -637,12 +652,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self._nominal_drag_k,
         )
         update = measurable & valid
-        if bool(update.any()):
-            alpha = self._drag_estimate_alpha
-            self.shuttle_drag_estimate[update] = (
-                (1.0 - alpha) * self.shuttle_drag_estimate[update]
-                + alpha * k_measured[update]
-            )
+        alpha = self._drag_estimate_alpha
+        estimate = self.shuttle_drag_estimate
+        torch.where(update, (1.0 - alpha) * estimate + alpha * k_measured, estimate, out=estimate)
 
     def _detect_landing(self):
         """Latch the landed flag as soon as the shuttle reaches the court floor."""
@@ -664,6 +676,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self._in_contact.copy_(contacts)
         height = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
         new_contacts = self._resolve_passive_touch(new_contacts)
+        valid_hits = []
         for side in range(2):
             hit = new_contacts[:, side] & ~self.rally_resolved
             wrong_turn = hit & (self.next_hitter != side)
@@ -675,8 +688,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 legal_serve & self.serve_active & (self.serve_server == side)
             )
             foul = wrong_turn | high_serve
-            self.rally_winner[foul] = 1 - side
-            self.rally_loser[foul] = side
+            self.rally_winner.masked_fill_(foul, 1 - side)
+            self.rally_loser.masked_fill_(foul, side)
             self.rally_resolved |= foul
             self.rally_just_resolved |= foul
 
@@ -689,29 +702,24 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self._outgoing_pressure.masked_fill_(valid, 0.0)
                 self._shot_crossed_net &= ~valid
                 self._shot_is_return = torch.where(valid, self.last_hitter >= 0, self._shot_is_return)
-            self.last_hitter[valid] = side
-            self.next_hitter[valid] = 1 - side
-            self.outgoing_eval_step[valid, side] = self.episode_length_buf[valid] + 1
-            if bool(valid.any()):
-                # Root-to-shuttle gap at the last pre-contact substep.  The
-                # post-contact shuttle position already contains the deflection
-                # (~0.2 m in one control step), which would overstate how far
-                # the body was.  ``_sub_prev_pos`` is the position before the
-                # substep that produced this contact.
-                origins = self.scene.env_origins
+            self.last_hitter.masked_fill_(valid, side)
+            self.next_hitter.masked_fill_(valid, 1 - side)
+            outgoing_step = self.outgoing_eval_step[:, side]
+            torch.where(valid, self.episode_length_buf + 1, outgoing_step, out=outgoing_step)
+            valid_hits.append(valid)
+
+        # Read articulation positions only for substeps with a new hit. One
+        # host check covers both players and retains the pre-contact geometry.
+        if bool((valid_hits[0] | valid_hits[1]).any()):
+            origins = self.scene.env_origins
+            prev = self._sub_prev_pos - origins
+            for side, valid in enumerate(valid_hits):
                 root = self._robots[side].data.root_pos_w - origins
-                prev = self._sub_prev_pos - origins
                 gap = torch.linalg.norm(root[:, :2] - prev[:, :2], dim=-1)
-                self.body_gap_at_hit[:, side] = torch.where(
-                    valid, gap, self.body_gap_at_hit[:, side]
-                )
-                serve_hit = (
-                    valid
-                    & getattr(self, "serve_active", torch.zeros_like(valid))
-                    & (getattr(self, "serve_server", torch.full_like(valid.long(), -1)) == side)
-                )
-                if bool(serve_hit.any()):
-                    self.serve_contact_root_x[serve_hit] = root[serve_hit, 0]
+                contact_gap = self.body_gap_at_hit[:, side]
+                torch.where(valid, gap, contact_gap, out=contact_gap)
+                serve_hit = valid & self.serve_active & (self.serve_server == side)
+                torch.where(serve_hit, root[:, 0], self.serve_contact_root_x, out=self.serve_contact_root_x)
 
     def _resolve_passive_touch(self, new_contacts: torch.Tensor) -> torch.Tensor:
         """Award the point when the shuttle reaches the frozen partner.
@@ -799,17 +807,15 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         # Opening serve: the server's first legal hit counts once the shuttle
         # crosses the net plane.  ``serve_hit_legal`` is latched in
         # ``_update_hits`` only when the contact height was <= 1.15 m.
-        for side in range(2):
-            pending = self.serve_active & (self.serve_server == side) & self.serve_pending
-            if bool(pending.any()):
-                if side == 0:
-                    crossed = (prev_local[:, 0] < 0.0) & (local[:, 0] >= 0.0)
-                else:
-                    crossed = (prev_local[:, 0] > 0.0) & (local[:, 0] <= 0.0)
-                success = pending & crossed & ~shot_fault & self.serve_hit_legal[:, side]
-                self.serve_success[success] = True
-                self.serve_success_event[success, side] = True
-                self.serve_pending[success] = False
+        prev_x, x = prev_local[:, 0], local[:, 0]
+        crossed = torch.stack(((prev_x < 0.0) & (x >= 0.0), (prev_x > 0.0) & (x <= 0.0)), dim=-1)
+        servers = torch.stack((self.serve_server == 0, self.serve_server == 1), dim=-1)
+        pending = self.serve_active & self.serve_pending & active & ~shot_fault
+        successful = pending[:, None] & servers & crossed & self.serve_hit_legal
+        self.serve_success_event |= successful
+        success = successful.any(dim=-1)
+        self.serve_success |= success
+        self.serve_pending &= ~success
         # Latch the first result: later physics substeps must not change it.
         hitter = torch.where(self.last_hitter >= 0, self.last_hitter, self.next_hitter)
         winner = torch.where(shot_fault, 1 - hitter, torch.full_like(hitter, -1))
@@ -823,9 +829,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.net_fault |= net_fault
         self.out_fault |= out_fault
         self.landing_event |= landed
-        self.landing_local[landed] = local[landed]
-        self.rally_winner[newly] = winner[newly]
-        self.rally_loser[newly] = 1 - winner[newly]
+        torch.where(landed[:, None], local, self.landing_local, out=self.landing_local)
+        torch.where(newly, winner, self.rally_winner, out=self.rally_winner)
+        torch.where(newly, 1 - winner, self.rally_loser, out=self.rally_loser)
         self.rally_resolved |= newly
         self.rally_just_resolved |= newly
         self._skip_resolution.zero_()
@@ -1494,6 +1500,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int]):
         """Log episode statistics and reset all per-environment event state."""
+        episode_metrics = {}
+        simulated = self.episode_length_buf[env_ids] > 0
         episode_length = self.episode_length_buf[env_ids].float().mean()
         player_0_hits = self.hit_count[env_ids, 0].float().mean()
         player_1_hits = self.hit_count[env_ids, 1].float().mean()
@@ -1573,24 +1581,24 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             lx = land_x[landed_serve]
             ly = land_y[landed_serve]
             in_court = (lx > 0.0) & (lx <= 6.70) & (ly <= 2.59)
-            self.extras["log"]["Metrics/Serve/landing_x_mean"] = lx.mean()
+            episode_metrics["Metrics/Serve/landing_x_mean"] = lx.mean()
             # Forward travel from the official serve contact at 2.55 m from
             # the net (-0.5*half_length+0.8).  +x is already "past the net", so
             # this is the distance the shuttle covered toward the opponent.
             # Was +5.90 (stale back-line era) and reported nonsense travel.
-            self.extras["log"]["Metrics/Serve/landing_forward"] = (lx + 2.55).mean()
-            self.extras["log"]["Metrics/Serve/landing_y_mean"] = ly.mean()
-            self.extras["log"]["Metrics/Serve/landing_short_rate"] = (
+            episode_metrics["Metrics/Serve/landing_forward"] = (lx + 2.55).mean()
+            episode_metrics["Metrics/Serve/landing_y_mean"] = ly.mean()
+            episode_metrics["Metrics/Serve/landing_short_rate"] = (
                 (lx < 0.0).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_long_rate"] = (
+            episode_metrics["Metrics/Serve/landing_long_rate"] = (
                 (lx > 6.70).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_wide_rate"] = (
+            episode_metrics["Metrics/Serve/landing_wide_rate"] = (
                 ((lx > 0.0) & (ly > 2.59)).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/landing_in_rate"] = in_court.float().mean()
-            self.extras["log"]["Metrics/Serve/landing_x_in"] = (
+            episode_metrics["Metrics/Serve/landing_in_rate"] = in_court.float().mean()
+            episode_metrics["Metrics/Serve/landing_x_in"] = (
                 lx[in_court].mean()
                 if bool(in_court.any())
                 else torch.zeros((), device=self.device)
@@ -1609,15 +1617,15 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             )
             ox = (pos[:, 0] * server_sign)[serve_out]
             oy = pos[:, 1].abs()[serve_out]
-            self.extras["log"]["Metrics/Serve/out_x_mean"] = ox.mean()
-            self.extras["log"]["Metrics/Serve/out_y_mean"] = oy.mean()
-            self.extras["log"]["Metrics/Serve/out_long_rate"] = (
+            episode_metrics["Metrics/Serve/out_x_mean"] = ox.mean()
+            episode_metrics["Metrics/Serve/out_y_mean"] = oy.mean()
+            episode_metrics["Metrics/Serve/out_long_rate"] = (
                 (ox > 6.70).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/out_wide_rate"] = (
+            episode_metrics["Metrics/Serve/out_wide_rate"] = (
                 ((ox > 0.0) & (oy > 2.59)).float().mean()
             )
-            self.extras["log"]["Metrics/Serve/out_back_rate"] = (
+            episode_metrics["Metrics/Serve/out_back_rate"] = (
                 (ox < 0.0).float().mean()
             )
         serve_hits = serve_mask & (
@@ -1626,7 +1634,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             ).squeeze(1) > 0
         )
         if bool(serve_hits.any()):
-            self.extras["log"]["Metrics/Serve/contact_root_x"] = (
+            episode_metrics["Metrics/Serve/contact_root_x"] = (
                 self.serve_contact_root_x[env_ids][serve_hits].mean()
             )
         # Compliance ground truth.  The old ``return_history`` only asks
@@ -1667,7 +1675,18 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         if self.cfg.planned_interception:
             legal_feed = self.opening_return[env_ids] & ~serve_mask
             legal_serve = self.verified_serve[env_ids] & serve_mask
-            self.extras["log"]["Metrics/Plan/opening_reachable"] = self.opening_reachable[env_ids].float().mean()
+            episode_metrics["Metrics/Plan/opening_reachable"] = self.opening_reachable[env_ids].float().mean()
+        if self._opening_practice_level is not None:
+            practice = simulated & (self._shuttle_level[env_ids] < 0)
+            shot = self._shuttle_shot[env_ids]
+            update_practice_counts(self._practice_counts, shot, practice & (shot >= 0), legal_feed)
+            episode_metrics["Metrics/Practice/reset_fraction"] = practice.float().mean()
+            completed = (legal_feed | legal_serve) & practice
+            episode_metrics["Metrics/Practice/attempts_per_reset_batch"] = practice.sum()
+            episode_metrics["Metrics/Practice/completions_per_reset_batch"] = completed.sum()
+            estimated = practice_success(self._practice_counts)
+            for name, index in SHOT_INDEX.items():
+                episode_metrics[f"Metrics/Practice/{name}_estimated_return"] = estimated[index]
         self.legal_return[env_ids] = legal_feed
         self.legal_serve[env_ids] = legal_serve
         non_serve = ~serve_mask
@@ -1692,13 +1711,13 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 serve_rows = env_ids[rows[valid]]
                 server_valid = server[valid]
                 serve_hit = self.hit_count[serve_rows, server_valid] > 0
-                self.extras["log"]["Metrics/Serve/server_hit_rate"] = serve_hit.float().mean()
+                episode_metrics["Metrics/Serve/server_hit_rate"] = serve_hit.float().mean()
                 pair_distance = self.approach_event_distance[serve_rows, server_valid]
                 pair_height = self.approach_event_height[serve_rows, server_valid]
                 known = pair_distance > 0.0
                 if bool(known.any()):
-                    self.extras["log"]["Metrics/Serve/server_racket_dist"] = pair_distance[known].mean()
-                    self.extras["log"]["Metrics/Serve/server_contact_height"] = pair_height[
+                    episode_metrics["Metrics/Serve/server_racket_dist"] = pair_distance[known].mean()
+                    episode_metrics["Metrics/Serve/server_contact_height"] = pair_height[
                         known
                     ].mean()
         if self.cfg.curriculum_enabled and self._curriculum_levels:
@@ -1731,7 +1750,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                     self._robots[1], env_ids
                 )
             current_level = len(self._curriculum_levels) - 1
-            current_mask = self._shuttle_level[env_ids] == current_level
+            current_mask = simulated & (self._shuttle_level[env_ids] == current_level)
             n_current = int(current_mask.sum())
             if n_current > 0:
                 feed_current = current_mask & non_serve
@@ -1814,31 +1833,31 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             # returned or is causing falls, independent of the level counters.
             shot_ids = self._shuttle_shot[env_ids]
             for shot, shot_id in SHOT_INDEX.items():
-                mask = shot_ids == shot_id
+                mask = (shot_ids == shot_id) & (self._shuttle_level[env_ids] >= 0)
                 if bool(mask.any()):
-                    self.extras["log"][f"Metrics/Feed/{shot}_return"] = rate[mask].mean()
-                    self.extras["log"][f"Metrics/Feed/{shot}_fall"] = fell[mask].float().mean()
+                    episode_metrics[f"Metrics/Feed/{shot}_return"] = rate[mask].mean()
+                    episode_metrics[f"Metrics/Feed/{shot}_fall"] = fell[mask].float().mean()
         # Phase 1.5 footwork ground truth, logged before the reset clears it.
         recv_col = recv_side.view(-1, 1)
         recv_hits = self.hit_count[env_ids].gather(1, recv_col).squeeze(1) > 0
         recv_gap = self.body_gap_at_hit[env_ids].gather(1, recv_col).squeeze(1)
         known_gap = recv_hits & (recv_gap < 9.0)
         if bool(known_gap.any()):
-            self.extras["log"]["Metrics/Rally/body_gap_at_contact"] = recv_gap[known_gap].mean()
+            episode_metrics["Metrics/Rally/body_gap_at_contact"] = recv_gap[known_gap].mean()
         contact_height = self.approach_event_height[env_ids].gather(1, recv_col).squeeze(1)
         known_height = recv_hits & (contact_height > 0.0)
         if bool(known_height.any()):
-            self.extras["log"]["Metrics/Rally/contact_height"] = contact_height[known_height].mean()
+            episode_metrics["Metrics/Rally/contact_height"] = contact_height[known_height].mean()
         fired = self.intercept_fired[env_ids]
         if bool(fired.any()):
-            self.extras["log"]["Metrics/Rally/intercept_lead"] = self.intercept_lead[env_ids][
+            episode_metrics["Metrics/Rally/intercept_lead"] = self.intercept_lead[env_ids][
                 fired
             ].mean()
         speed_count = self._approach_speed_count[env_ids].gather(1, recv_col).squeeze(1)
         speed_sum = self._approach_speed_sum[env_ids].gather(1, recv_col).squeeze(1)
         has_speed = speed_count > 0
         if bool(has_speed.any()):
-            self.extras["log"]["Metrics/Rally/approach_speed"] = (
+            episode_metrics["Metrics/Rally/approach_speed"] = (
                 speed_sum[has_speed] / speed_count[has_speed]
             ).mean()
         path_len = self._path_length[env_ids].gather(1, recv_col).squeeze(1)
@@ -1848,10 +1867,11 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         net_travel = torch.linalg.norm(recv_xy - start_xy, dim=-1)
         moving = path_len > 0.1
         if bool(moving.any()):
-            self.extras["log"]["Metrics/Rally/travel_efficiency"] = (
+            episode_metrics["Metrics/Rally/travel_efficiency"] = (
                 net_travel[moving] / path_len[moving]
             ).clamp(max=2.0).mean()
         super()._reset_idx(env_ids)
+        self.extras["log"].update(episode_metrics)
         if getattr(self.cfg, "serve_return_replay_path", None):
             server = self.serve_server[env_ids].clone()
             receiver = 1 - server

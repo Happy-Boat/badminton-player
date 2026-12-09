@@ -33,6 +33,31 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 预算到点后停止新的仿真步和更新，保存最近一次完成的更新。先用 `--num_envs 4 --max_iterations 2`
 做冒烟测试，再依据实际训练吞吐量选择并行场地数。历史 checkpoint 和日志未包含在这个 Git 快照中。
 
+### 加速训练
+
+`--accelerated` 在每次重置时将 30% 的开局分配给短练习。从第一轮就接触高远球、吊球、
+网前球、平抽和杀球。`planned_match` 的短练习中也包含官方发球。完成一次有效回球或发球后，
+练习立即重置，常规对局仍按原规则继续。采样优先练成功率居中的球型，每类球都有保底份额，
+掌握得越好就越少使用接球站位辅助。主课程只根据自身档位的回球、发球和摔倒统计晋级。
+
+    python scripts/rsl_rl/train.py --headless --stage planned_match --accelerated \
+        --num_envs 1024 --seed 42 --time-budget-hours 24
+
+两个球员共用一次球路积分，观测仍按各自坐标系计算。发球机启动时把所有合格球汇入同一个池，
+并复用固定阻力下的落点预测。接触和判分仍在每个物理子步执行，常见路径使用固定形状的张量
+掩码，以减少 CPU 等待 GPU 的次数。此次改动保留 1 kHz 物理和 50 Hz 控制默认值。
+
+可用同一份起始权重、随机种子和并行场地数各跑一次带与不带 `--accelerated` 的实验。
+用以下命令查看采样吞吐量、采集和 PPO 更新耗时，以及练习球型的估计回球率。
+
+    python tools/report_training.py --run logs/rsl_rl/planned_match/运行目录
+
+学习速度按固定仿真步数与固定墙钟时间分别比较。用下面的 `eval_hit_move.py --level 3`
+测无站位辅助的各球型接球率，再用课程 `play` 对固定对手评估胜率。
+开局练习参考了根据当前能力分配样本的思路。采样指标用本项目的有效回球率。
+[Prioritized Level Replay](https://proceedings.mlr.press/v139/jiang21b.html) ·
+[分阶段人形羽毛球](https://arxiv.org/abs/2511.11218)
+
 ### 诊断和测量
 
 旧默认入口是固定抛球的 `selfplay`。历史 `hit_move` 深高远球的主要失败是来球与站位的

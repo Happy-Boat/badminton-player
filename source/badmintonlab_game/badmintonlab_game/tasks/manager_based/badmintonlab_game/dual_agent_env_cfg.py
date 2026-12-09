@@ -693,6 +693,7 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
     planned_interception: bool = False
     interception_speed: float = 1.55
     interception_spawn_assist: bool = False
+    opening_practice_fraction: float = 0.0
     # Official play-branch reset geometry (BadmintonLab-Game @ play,
     # player0_cfg.reset_player_0_root): x = -0.5*half_length +- 0.35 with
     # half_length = 6.7, i.e. MID-COURT -3.70..-3.00 (distance from net

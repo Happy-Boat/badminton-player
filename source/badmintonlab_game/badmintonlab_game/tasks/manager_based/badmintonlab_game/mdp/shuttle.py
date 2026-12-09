@@ -565,6 +565,62 @@ def estimate_drag_k(
     return k_meas, valid
 
 
+def _draw_launch_candidates(n: int, shot: ShotType, device) -> tuple[torch.Tensor, torch.Tensor]:
+    yaw_limit = math.radians(shot.yaw_limit_deg)
+    start = torch.stack(
+        (
+            torch.empty(n, device=device).uniform_(*shot.launch_x),
+            torch.empty(n, device=device).uniform_(*shot.launch_y),
+            torch.empty(n, device=device).uniform_(*shot.launch_z),
+        ),
+        dim=-1,
+    )
+    speed = torch.empty(n, device=device).uniform_(*shot.speed)
+    elevation = torch.empty(n, device=device).uniform_(*shot.elevation) * math.pi / 180.0
+    yaw = torch.empty(n, device=device).uniform_(-yaw_limit, yaw_limit)
+    horizontal = speed * torch.cos(elevation)
+    vel = torch.stack(
+        (-horizontal * torch.cos(yaw), horizontal * torch.sin(yaw), speed * torch.sin(elevation)),
+        dim=-1,
+    )
+    return start, vel
+
+
+def _collect_launch_pool(
+    n: int, shot: ShotType, device, dt: float, steps: int, attempts: int = 64
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Collect valid launches into a shared pool instead of filling fixed slots."""
+    starts, velocities = [], []
+    drag = torch.full((n, 1), NOMINAL_DRAG_K, device=device)
+    accepted = 0
+    proposed = 0
+    for _ in range(attempts):
+        # Contract the last batch using the observed acceptance rate. Keep the
+        # sample cap identical to the legacy rejection sampler for rare shots.
+        rate = (accepted + 1) / (proposed + 1)
+        batch = min(n, max(32, math.ceil(1.25 * (n - accepted) / rate)))
+        start, vel = _draw_launch_candidates(batch, shot, device)
+        _, valid, _ = _classify_launch(start, vel, drag[:batch], NOMINAL_MASS, dt, steps, shot=shot)
+        ids = valid.nonzero(as_tuple=True)[0][: n - accepted]
+        starts.append(start[ids])
+        velocities.append(vel[ids])
+        accepted += ids.numel()
+        proposed += batch
+        if accepted == n:
+            break
+
+    if accepted == 0:
+        raise RuntimeError(f"shot {shot.name!r} found no strictly valid launch; widen the launch/target ranges")
+    start = torch.cat(starts)
+    vel = torch.cat(velocities)
+    missing = n - accepted
+    if missing:
+        pick = torch.randint(accepted, (missing,), device=device)
+        start = torch.cat((start, start[pick]))
+        vel = torch.cat((vel, vel[pick]))
+    return start, vel, missing
+
+
 def _sample_shot_canonical(
     n: int,
     shot: ShotType,
@@ -590,24 +646,8 @@ def _sample_shot_canonical(
     best_landing = torch.zeros((n, 2), device=device, dtype=dtype)
     chosen = torch.zeros(n, dtype=torch.bool, device=device)
 
-    yaw_limit = math.radians(shot.yaw_limit_deg)
     for _ in range(attempts):
-        start = torch.stack(
-            (
-                torch.empty(n, device=device).uniform_(*shot.launch_x),
-                torch.empty(n, device=device).uniform_(*shot.launch_y),
-                torch.empty(n, device=device).uniform_(*shot.launch_z),
-            ),
-            dim=-1,
-        )
-        speed = torch.empty(n, device=device).uniform_(*shot.speed)
-        elevation = torch.empty(n, device=device).uniform_(*shot.elevation) * math.pi / 180.0
-        yaw = torch.empty(n, device=device).uniform_(-yaw_limit, yaw_limit)
-        horizontal = speed * torch.cos(elevation)
-        vel = torch.stack(
-            (-horizontal * torch.cos(yaw), horizontal * torch.sin(yaw), speed * torch.sin(elevation)),
-            dim=-1,
-        )
+        start, vel = _draw_launch_candidates(n, shot, device)
         _, valid, landing = _classify_launch(
             start, vel, drag_k, mass, dt, steps, shot=shot
         )
@@ -700,25 +740,26 @@ def _sample_pool(env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: 
         setattr(env, "_launch_pool_caches", caches)
     cache = caches.get(shot)
     if cache is None:
-        start_pool, vel_pool, landing_pool, intercept_pool, duplicate_fills = _sample_shot_canonical(
-            LAUNCH_POOL_SIZE,
-            shot,
-            device,
-            dt=SIM_DT,
-            steps=int(4.0 / SIM_DT),
-        )
+        nominal = getattr(env, "_track_drag", True) is False
+        if getattr(getattr(env, "cfg", None), "planned_interception", False):
+            start_pool, vel_pool, duplicate_fills = _collect_launch_pool(
+                LAUNCH_POOL_SIZE, shot, device, SIM_DT, int(4.0 / SIM_DT)
+            )
+        else:
+            start_pool, vel_pool, _, _, duplicate_fills = _sample_shot_canonical(
+                LAUNCH_POOL_SIZE, shot, device, dt=SIM_DT, steps=int(4.0 / SIM_DT)
+            )
         if duplicate_fills:
             print(
                 f"[LAUNCH] {shot.name}: strict pool reused {duplicate_fills}/{LAUNCH_POOL_SIZE} "
                 "valid shots to avoid degraded fallbacks",
                 flush=True,
             )
-        cache = {
-            "start": start_pool,
-            "vel": vel_pool,
-            "landing": landing_pool,
-            "intercept": intercept_pool,
-        }
+        cache = {"start": start_pool, "vel": vel_pool}
+        if nominal:
+            drag_k = getattr(env, "_nominal_drag_k", NOMINAL_DRAG_K)
+            drag = start_pool.new_full((len(start_pool), 1), drag_k)
+            cache["landing"], cache["intercept"] = predict_targets(start_pool, vel_pool, drag, NOMINAL_MASS)
         caches[shot] = cache
 
     index = torch.randint(0, cache["start"].shape[0], (n,), device=device)
@@ -733,14 +774,15 @@ def _sample_pool(env, env_ids: torch.Tensor, receiver_side: torch.Tensor, shot: 
     # Re-predict the frozen landing/interception targets under this court's
     # online drag estimate so the shaping target matches the shuttle it is
     # actually chasing (the pool itself is sampled under nominal drag).
-    drag_estimate = getattr(env, "shuttle_drag_estimate", None)
-    if drag_estimate is None:
-        drag_k = torch.full((n, 1), NOMINAL_DRAG_K, device=device, dtype=dtype)
+    if "landing" in cache:
+        landing, intercept = cache["landing"][index], cache["intercept"][index]
     else:
-        drag_k = drag_estimate[env_ids].reshape(-1, 1).to(device=device, dtype=dtype)
-    landing, intercept = predict_targets(
-        start, vel, drag_k, float(NOMINAL_MASS), dt=0.05, steps=60
-    )
+        drag_estimate = getattr(env, "shuttle_drag_estimate", None)
+        if drag_estimate is None:
+            drag_k = torch.full((n, 1), NOMINAL_DRAG_K, device=device, dtype=dtype)
+        else:
+            drag_k = drag_estimate[env_ids].reshape(-1, 1).to(device=device, dtype=dtype)
+        landing, intercept = predict_targets(start, vel, drag_k, NOMINAL_MASS)
     start_world = torch.stack((sign * start[:, 0], sign * start[:, 1], start[:, 2]), dim=-1) + origins
     velocity_world = torch.stack((sign * vel[:, 0], sign * vel[:, 1], vel[:, 2]), dim=-1)
     # Court-local landing/interception points (no env origin), already mirrored

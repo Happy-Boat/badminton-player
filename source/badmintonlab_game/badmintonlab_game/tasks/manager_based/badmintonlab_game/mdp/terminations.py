@@ -50,3 +50,9 @@ def robot_fell(
             side = 0 if asset_cfg.name == "robot_0" else 1
             fell = fell & (active == side)
     return fell
+
+
+
+def opening_practice_done(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """End the exercise after a verified opening, with normal rally scores intact."""
+    return (env._shuttle_level < 0) & (env.opening_return | env.verified_serve)

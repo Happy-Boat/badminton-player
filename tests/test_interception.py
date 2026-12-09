@@ -1,7 +1,9 @@
 """CPU checks for trajectory planning and the course submission interface."""
 
 from __future__ import annotations
+import __future__
 
+import ast
 import importlib.util
 import sys
 from pathlib import Path
@@ -146,3 +148,155 @@ def test_submission_mirror_preserves_legacy_observation_order():
         assert obs.index("match_flags = ObsTerm") < obs.index("interception_plan = ObsTerm")
         assert f'func=interception_plan_observation, params={{"asset_cfg": SceneEntityCfg("robot_{side}"), "side": {side}}}' in obs
         compile(planned, name, "exec")
+
+
+def test_paired_flight_prediction_only_integrates_once(monkeypatch):
+    tree = ast.parse(generator.FUNCTIONS.lstrip())
+    names = {"_self_sign", "_predict_shuttle_features", "shuttle_prediction"}
+    constants = {"_NOMINAL_DRAG_K", "_NOMINAL_MASS", "_GRAVITY_Z"}
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+        or isinstance(node, ast.Assign) and node.targets[0].id in constants
+    ]
+    module = ast.Module(body=nodes, type_ignores=[])
+    scope = {"torch": torch}
+    exec(compile(module, generator.__file__, "exec", flags=__future__.annotations.compiler_flag), scope)
+
+    pos = torch.tensor([[4.0, 0.5, 3.0], [-3.0, -0.8, 2.0], [-2.1, 0.0, 0.9]])
+    velocity = torch.tensor([[-17.0, 2.0, 3.0], [15.0, 3.0, 5.0], [0.0, 0.0, -3.0]])
+
+    class Scene(dict):
+        env_origins = torch.zeros_like(pos)
+
+    scene = Scene(
+        shuttle=SimpleNamespace(data=SimpleNamespace(root_pos_w=pos, root_lin_vel_w=velocity)),
+        robot_0=SimpleNamespace(data=SimpleNamespace(root_pos_w=torch.full_like(pos, -3.0))),
+        robot_1=SimpleNamespace(data=SimpleNamespace(root_pos_w=torch.full_like(pos, 3.0))),
+    )
+    env = SimpleNamespace(scene=scene, _sim_step_counter=20)
+    shuttle_cfg = SimpleNamespace(name="shuttle")
+    integrate = scope["_predict_shuttle_features"]
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return integrate(*args)
+
+    monkeypatch.setitem(scope, "_predict_shuttle_features", counted)
+    original_shuttle = pos.clone()
+    for side in (0, 1):
+        sign = 1 - 2 * side
+        mirror = torch.tensor([sign, sign, 1])
+        trajectory = shuttle.integrate(
+            pos * mirror, velocity * mirror, torch.full((3, 1), shuttle.NOMINAL_DRAG_K),
+            shuttle.NOMINAL_MASS, dt=0.05, steps=60,
+        )
+        expected_future = trajectory[[3, 6, 9]].transpose(0, 1).reshape(3, 9).clamp(-20.0, 20.0)
+        crossed, _, _, landing, _ = shuttle._flight_summary(trajectory, 0.05)
+        x, z = trajectory[..., 0], trajectory[..., 2]
+        net = (x[:-1] > 0.0) & (x[1:] <= 0.0)
+        time_net = (net.float().argmax(dim=0) + 1) * 0.05 * crossed
+        below = z <= 1.1
+        time_below = below.float().argmax(dim=0) * 0.05 * below.any(dim=0)
+        expected = torch.cat(
+            (expected_future, landing[:, :2].clamp(-10.0, 10.0), time_below[:, None], time_net[:, None]), dim=1
+        )
+        actual = scope["shuttle_prediction"](env, SimpleNamespace(name=f"robot_{side}"), shuttle_cfg)
+        torch.testing.assert_close(actual, expected)
+    assert len(calls) == 1
+    torch.testing.assert_close(pos, original_shuttle)
+
+    # A new observation pass at the same tick can follow a reset.
+    pos[0, 0] += 1.0
+    scope["shuttle_prediction"](env, SimpleNamespace(name="robot_0"), shuttle_cfg)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("attempts", [1, 64])
+def test_collected_launch_pool_preserves_strict_shot_validation(attempts):
+    torch.manual_seed(0)
+    count = 256
+    spec = shuttle.resolve_shot("smash")
+    start, velocity, duplicates = shuttle._collect_launch_pool(count, spec, "cpu", 0.01, 300, attempts=attempts)
+    _, valid, _ = shuttle._classify_launch(
+        start, velocity, torch.full((count, 1), shuttle.NOMINAL_DRAG_K), shuttle.NOMINAL_MASS, 0.01, 300, shot=spec,
+    )
+    assert valid.numel() == count
+    assert bool(valid.all())
+    assert (duplicates > 0) == (attempts == 1)
+
+
+def test_practice_prioritization():
+    practice = load_module("badminton_practice", generator.PACKAGE_DIR / "mdp" / "practice.py")
+    counts = torch.zeros((2, 3))
+    ids = torch.tensor([0, 0, 1, 1, 2, 2, -1, 0])
+    recorded = torch.tensor([True, True, True, True, True, True, False, False])
+    returned = torch.tensor([False, False, False, True, True, True, True, True])
+    for _ in range(80):
+        practice.update_practice_counts(counts, ids, recorded, returned)
+    success = practice.practice_success(counts)
+    assert success[0] < 0.05
+    assert success[1] == pytest.approx(0.50)
+    assert success[2] > 0.95
+    weights = practice.practice_weights(torch.ones(3) / 3, success)
+    assert weights[1] > weights[0] > weights[2] > 0.25 / 3
+    assert weights.sum() == pytest.approx(1)
+    assistance = practice.practice_assistance(success)
+    assert assistance[0] > assistance[1] > assistance[2]
+
+
+def test_training_substep_keeps_course_fault_order():
+    env_source = generator.PACKAGE_DIR / "dual_agent_env.py"
+    court_source = next((ROOT / "source").rglob("assets/court.py"))
+    court = ast.parse(court_source.read_text(encoding="utf-8"))
+    names = {"net_height_at_y", "is_net_fault", "crossed_net", "is_out_of_bounds"}
+    nodes = [node for node in court.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    env = ast.parse(env_source.read_text(encoding="utf-8"))
+    env_class = next(node for node in env.body if isinstance(node, ast.ClassDef) and node.name == "DualAgentBadmintonEnv")
+    nodes.extend(node for node in env_class.body if isinstance(node, ast.FunctionDef) and node.name == "_update_rally_result")
+    scope = {"torch": torch}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(env_source), "exec",
+                 flags=__future__.annotations.compiler_flag), scope)
+
+    def flags(*shape):
+        return torch.zeros(shape, dtype=torch.bool)
+
+    match = SimpleNamespace(
+        _sub_prev_pos=torch.tensor([[-0.1, 0, 2.0], [-0.1, 0, 1.0], [-2.0, 0, 0.05], [6.5, 0, 2], [-0.1, 0, 2]]),
+        _sub_curr_pos=torch.tensor([[0.1, 0, 2.0], [0.1, 0, 1.0], [-2.0, 0, 0.02], [7.0, 0, 2], [0.1, 0, 2]]),
+        scene=SimpleNamespace(env_origins=torch.zeros((5, 3))),
+        cfg=SimpleNamespace(
+            planned_interception=True,
+            court=SimpleNamespace(
+                net_x=0, net_center_height=1.524, net_edge_height=1.55, half_length=6.7,
+                doubles_half_width=3.05, singles_half_width=2.59, use_singles_bounds=True,
+            ),
+        ),
+        rally_resolved=torch.tensor([False, False, False, False, True]),
+        rally_just_resolved=flags(5),
+        _skip_resolution=flags(5),
+        _shot_crossed_net=torch.tensor([False, False, True, True, False]),
+        last_hitter=torch.tensor([0, 0, 1, 0, 0]),
+        next_hitter=torch.tensor([1, 1, 0, 1, 1]),
+        serve_active=torch.tensor([True, True, False, False, True]),
+        serve_pending=torch.tensor([True, True, False, False, True]),
+        serve_server=torch.tensor([0, 0, -1, -1, 0]),
+        serve_hit_legal=torch.tensor([[True, False], [True, False], [False, False], [False, False], [True, False]]),
+        serve_success_event=flags(5, 2),
+        serve_success=flags(5),
+        net_fault=flags(5),
+        out_fault=flags(5),
+        shuttle_landed=torch.tensor([False, False, True, False, False]),
+        rally_winner=torch.tensor([-1, -1, -1, -1, 0]),
+        rally_loser=torch.tensor([-1, -1, -1, -1, 1]),
+        landing_event=flags(5),
+        landing_local=torch.zeros((5, 3)),
+    )
+    match._mark_delivered_shot = lambda landed, hitter: setattr(match, "delivered", landed & (hitter == 1))
+    scope["_update_rally_result"](match)
+    assert match.serve_success.tolist() == [True, False, False, False, False]
+    assert match.net_fault.tolist() == [False, True, False, False, False]
+    assert match.out_fault.tolist() == [False, False, False, True, False]
+    assert match.delivered.tolist() == [False, False, True, False, False]
+    assert match.rally_winner.tolist() == [-1, 1, 1, 1, 0]

@@ -92,6 +92,10 @@ parser.add_argument(
     default="fixed",
     help="hit_move reward ablation; phase stops stale target rewards after the first hit.",
 )
+parser.add_argument(
+    "--accelerated", action="store_true",
+    help="Mix short, adaptive opening drills with the planned curriculum and full rallies.",
+)
 parser.add_argument("--freeze-curriculum", action="store_true", help="Disable curriculum promotion for controlled runs.")
 parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
 parser.add_argument("--video", action="store_true", help="Record training videos.")
@@ -155,6 +159,11 @@ if args_cli.warm_start and (
     args_cli.stage not in ("planned_receive", "planned_match") or args_cli.resume or args_cli.checkpoint
 ):
     parser.error("--warm-start requires a planned stage and cannot be combined with --resume or --checkpoint")
+if args_cli.accelerated and (
+    args_cli.stage not in ("planned_receive", "planned_match")
+    or args_cli.serve_return_data or args_cli.frozen_opponent
+):
+    parser.error("--accelerated requires planned_receive or planned_match with the built-in openings")
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
@@ -166,6 +175,7 @@ import torch
 from rsl_rl.runners import OnPolicyRunner
 
 from isaaclab.envs import ManagerBasedRLEnvCfg
+from isaaclab.managers import TerminationTermCfg
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg
@@ -174,6 +184,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import badmintonlab_game.tasks  # noqa: F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env_cfg import apply_stage
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.mdp.terminations import opening_practice_done
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import (
     FrozenOpponentVecEnvWrapper,
     SharedPolicyVecEnvWrapper,
@@ -234,6 +245,10 @@ def learn_until(runner, max_iterations: int, deadline: float) -> None:
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
     apply_stage(env_cfg, args_cli.stage)
+    if args_cli.accelerated:
+        env_cfg.opening_practice_fraction = 0.30
+        env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
+        print("[INFO] Accelerated curriculum: 30% opening practice at reset.", flush=True)
     if args_cli.passive_action_scale is not None:
         env_cfg.passive_action_scale = args_cli.passive_action_scale
         print(f"[INFO] Passive action scale: {env_cfg.passive_action_scale}", flush=True)
