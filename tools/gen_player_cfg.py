@@ -10,6 +10,8 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
+import ast
 from pathlib import Path
 
 PACKAGE_DIR = (
@@ -388,7 +390,89 @@ class ObsCfg(ObsGroup):
 '''
 
 
-def render(side: int) -> str:
+PLANNED_OBSERVATION = """
+
+
+def interception_plan_observation(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg, side: int) -> torch.Tensor:
+    # Managers call observation functions once before the game initializes.
+    if not hasattr(env, "next_hitter"):
+        return torch.zeros((env.num_envs, 8), device=env.device)
+    origins = env.scene.env_origins
+    robot = env.scene[asset_cfg.name]
+    tick = env._sim_step_counter // env.cfg.decimation
+    state = getattr(env, "_student_interception_plan", None)
+    if state is None:
+        state = {
+            "tick": -1,
+            "stamp": torch.zeros_like(env.next_hitter),
+            "contact": torch.zeros_like(origins),
+            "stance": torch.zeros_like(origins[:, :2]),
+            "time": torch.zeros_like(origins[:, 0]),
+            "slack": torch.zeros_like(origins[:, 0]),
+            "valid": torch.zeros_like(env.next_hitter, dtype=torch.bool),
+        }
+        env._student_interception_plan = state
+    if state["tick"] != tick:
+        shuttle = env.scene["shuttle"]
+        velocity = shuttle.data.root_lin_vel_w
+        if tick % 4 == 0 or state["tick"] < 0:
+            ids = torch.arange(env.num_envs, device=env.device)
+        else:
+            dropped = (env.last_hitter < 0) & (velocity.square().sum(dim=-1) < 1e-8)
+            ids = (env.just_hit.any(dim=-1) | dropped).nonzero(as_tuple=False).flatten()
+        if ids.numel() > 0:
+            robots = (env.scene["robot_0"], env.scene["robot_1"])
+            root = torch.stack([body.data.root_pos_w[ids, :2] for body in robots], dim=1) - origins[ids, None, :2]
+            root_vel = torch.stack([body.data.root_lin_vel_w[ids, :2] for body in robots], dim=1)
+            drag = velocity.new_full((len(ids), 1), NOMINAL_DRAG_K)
+            plan = plan_intercept_world(
+                shuttle.data.root_pos_w[ids] - origins[ids], velocity[ids], root, root_vel,
+                env.next_hitter[ids], env.last_hitter[ids], drag,
+            )
+            state["stamp"][ids] = tick
+            state["contact"][ids] = plan.contact
+            state["stance"][ids] = plan.stance
+            state["time"][ids] = plan.time
+            state["slack"][ids] = plan.budget - plan.travel
+            state["valid"][ids] = plan.valid
+        state["tick"] = tick
+    time = (state["time"] - (tick - state["stamp"]) * env.step_dt).clamp_min(0.0)
+    return interception_features(
+        robot.data.root_pos_w - origins, side, env.next_hitter, state["contact"],
+        state["stance"], time, state["slack"], state["valid"],
+    )
+"""
+
+PLANNED_TERM = """
+    interception_plan = ObsTerm(
+        func=interception_plan_observation, params={{"asset_cfg": SceneEntityCfg("robot_{side}"), "side": {side}}}
+    )
+"""
+
+
+def portable_interception() -> str:
+    """Embed the same Torch-only geometry in the self-contained submission."""
+    source = (PACKAGE_DIR / "mdp" / "shuttle.py").read_text(encoding="utf-8")
+    constants = {
+        "NOMINAL_DRAG_K", "NOMINAL_MASS", "GRAVITY", "LANDING_HEIGHT", "HALF_LENGTH",
+        "SINGLES_HALF_WIDTH", "POLICY_INTERCEPTION_SPEED", "SERVE_SPAWN_X", "SERVE_SPAWN_Y",
+    }
+    functions = {
+        "InterceptionPlan", "predict_flight", "plan_intercept", "plan_intercept_world",
+        "recovery_position", "interception_features",
+    }
+    snippets = ["from typing import NamedTuple"]
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in constants for target in node.targets
+        ):
+            snippets.append(ast.get_source_segment(source, node))
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in functions:
+            snippets.append(ast.get_source_segment(source, node))
+    return "\n\n" + "\n\n".join(snippets) + PLANNED_OBSERVATION
+
+
+def render(side: int, *, planned: bool = False) -> str:
     if side == 0:
         x_range = "(-0.5 * _COURT_CFG.half_length - 0.35, -0.5 * _COURT_CFG.half_length + 0.35)"
         yaw_range = "(-0.12, 0.12)"
@@ -397,17 +481,32 @@ def render(side: int) -> str:
         x_range = "(0.5 * _COURT_CFG.half_length - 0.35, 0.5 * _COURT_CFG.half_length + 0.35)"
         yaw_range = "(math.pi - 0.12, math.pi + 0.12)"
         y_range = "_ROBOT_RESET_Y_RANGE_OPP"
+    if planned:
+        x_range = "(-SERVE_SPAWN_X[1], -SERVE_SPAWN_X[0])" if side == 0 else "SERVE_SPAWN_X"
+        y_range = "SERVE_SPAWN_Y" if side == 0 else "(-SERVE_SPAWN_Y[1], -SERVE_SPAWN_Y[0])"
     fmt = {"side": side, "opp": 1 - side, "x_range": x_range, "yaw_range": yaw_range, "y_range": y_range}
-    return HEADER.format(**fmt) + FUNCTIONS + EVENTS.format(**fmt) + OBS.format(**fmt)
+    observations = OBS
+    extra = ""
+    if planned:
+        extra = portable_interception()
+        observations = observations.replace("    def __post_init__(self):", PLANNED_TERM + "\n    def __post_init__(self):")
+    return HEADER.format(**fmt) + FUNCTIONS + extra + EVENTS.format(**fmt) + observations.format(**fmt)
 
 
 def main() -> None:
-    player0 = PACKAGE_DIR / "player_cfg.py"
-    player1 = PACKAGE_DIR / "player1_cfg.py"
-    player0.write_text(render(0), encoding="utf-8")
-    player1.write_text(render(1), encoding="utf-8")
-    print(f"wrote {player0}")
-    print(f"wrote {player1}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--planned", action="store_true", help="Include the eight planned interception features.")
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if args.planned and args.output_dir is None:
+        parser.error("--planned requires --output-dir for the submission files")
+    output = args.output_dir or PACKAGE_DIR
+    output.mkdir(parents=True, exist_ok=True)
+    for side, name in enumerate(("player_cfg.py", "player1_cfg.py")):
+        path = output / name
+        path.write_text(render(side, planned=args.planned), encoding="utf-8")
+        print(f"wrote {path}")
+
 
 
 if __name__ == "__main__":

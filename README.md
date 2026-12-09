@@ -16,21 +16,77 @@ Booster T1 羽毛球机器人共享策略自对弈训练，基于 Isaac Lab 和 
 python -m pip install -e source/badmintonlab_game
 ```
 
-## 训练
+## 24 小时训练
 
-```bash
-python scripts/rsl_rl/train.py --headless
-```
+`planned_receive` 是默认的接球训练，`planned_match` 是面向课程评测的对战训练。
+两者都用 1 kHz 物理和 50 Hz 神经网络策略。规划器用当前球速和机器人状态，
+在多个击球时刻和正面、侧身站位中选择运动可达的目标。课程从易球和部分辅助站位开始，
+逐步缩减辅助，最后加入无辅助的混合喂球。`planned_match` 还会增加课程规则发球，
+最后一级只用规则发球开局。训练和提交配置使用彼此镜像的靠近发球击球点的准备站位，球仍由课程环境放置。
 
-默认任务为 `BadmintonLab-Game`。可以先用较少球场进行冒烟检查：
+    python scripts/rsl_rl/train.py --headless --stage planned_match \
+        --num_envs 1024 --seed 42 --time-budget-hours 24
 
-```bash
-python scripts/rsl_rl/train.py --headless --num_envs 4 --max_iterations 2
-```
+如果持有旧的原生 `model_5200.pt`，在该命令上加
+`--warm-start /path/to/model_5200.pt --reset-noise --noise-std 0.18`。热启动保留原有
+actor 和 critic 的初始输出，新增的八维特征从零权重开始参与学习。训练时钟涵盖进程启动，
+预算到点后停止新的仿真步和更新，保存最近一次完成的更新。先用 `--num_envs 4 --max_iterations 2`
+做冒烟测试，再依据实际训练吞吐量选择并行场地数。历史 checkpoint 和日志未包含在这个 Git 快照中。
 
-## 权重与结果
+### 诊断和测量
 
-`hit_move_v2` 是当前版本：一块场地上两个 T1 共享同一策略真实对打，按 9 关球型课程逐级放宽（warmup → slow_wide → depth_front → depth_back → width → net → drive → smash → mixed），另有第 10 关规则发球。训练在 4096 块并行球场、约 16.7 s/迭代下进行到 5200 次迭代。
+旧默认入口是固定抛球的 `selfplay`。历史 `hit_move` 深高远球的主要失败是来球与站位的
+配对超出了旧步态，固定 1.6 m 截面也漏掉了压低的球。旧的 50 ms 显式积分在高速段还有
+较大的水平漂移。新判据按合法接回球和逐球型摔倒率升课。击球后的回位、出球压力和实际得分
+分别进入训练信号，跨网后出界的球不会被当成已完成回球。
+
+    python tools/validate_interception.py --samples 1024
+    python -m pytest -q tests/test_interception.py
+
+    python tools/eval_hit_move.py --stage planned_receive --level 3 \
+        --checkpoint /path/to/model.pt --seed 42 --opportunities 2048 \
+        --output artifacts/planned_receive_seed42.json
+
+用相同的场地、档位和种子测试旧权重时加 `--legacy-checkpoint`。对比 JSON 的 `per_shot`
+中的有效回球及摔倒率，尤其关注 `deep_clear`、`net`、`drive` 和 `smash`。离线飞行测试用同一
+批球和 1 ms 数值积分作参考，每球型抽样 1024 次。深高远球的飞行位置 P90 误差从
+3.52 m 降到 0.067 m。在假设 1.55 m/s 步速、3.0 m/s² 加速度和中场起步时，新规划器
+估计只有 34.6% 的这类球有可达击球点。这些数字是模型诊断，接球率由 Isaac Sim 对局评估。
+
+### 课程提交和官方对战
+
+以 [课程 play 分支](https://github.com/ailab-pku/BadmintonLab-Game/tree/play) 的规则和代码为准。
+开局由随机一方击打静止下落的球，击球高度上限 1.15 m。落地、出界、下网及违例由官方环境
+判分。摔倒本身不判负，官方比赛无回合计时上限。训练对局保留 30 秒 PPO 回合上限。
+
+    python tools/gen_player_cfg.py --planned --output-dir submission
+    python scripts/rsl_rl/export_torchscript.py --checkpoint /path/to/model.pt \
+        --output submission/player.pt
+
+提交 `submission/player_cfg.py` 和 `submission/player.pt`。规划目标只作为自定义观测，
+关节动作由神经网络输出。新策略有 132 维输入和 23 维动作，冻结的归一化由导出的模型执行。
+`submission/player1_cfg.py` 用于本地镜像测试。
+
+在本仓库运行下面的同步命令，将候选策略配置接入独立的课程 `play` checkout。与对手各自使用
+匹配各自策略的配置。与原 124 维旧策略对战时，可对旧策略一侧运行默认模式的同步命令。
+
+    python tools/sync_play_cfg.py --planned --side 0 --play-root /path/to/course-play
+
+切换到课程 checkout 且激活其 Python 环境后，用课程脚本比较实力。用多个种子、交换场地两侧，
+并对固定对手汇总正式判分。镜像自对弈用于测流程，对战强度以固定对手对局为准。
+
+    python scripts/rsl_rl/play.py --headless --num_envs 32 --num_rallies 100 --seed 42 \
+        --player0_checkpoint /path/to/submission/player.pt \
+        --player1_checkpoint /path/to/opponent.pt
+
+方法参考 [ETH 的羽毛球轨迹预测与全身控制](https://doi.org/10.1126/scirobotics.adu3922)、
+[分阶段人形羽毛球训练](https://arxiv.org/abs/2511.11218) 和
+[DeepMind 的竞赛机器人技能分解](https://arxiv.org/abs/2408.03906)。
+
+
+## 历史基线与结果
+
+`hit_move_v2` 是历史基线：一块场地上两个 T1 共享同一策略真实对打，按 9 关球型课程逐级放宽（warmup → slow_wide → depth_front → depth_back → width → net → drive → smash → mixed），另有第 10 关规则发球。训练在 4096 块并行球场、约 16.7 s/迭代下进行到 5200 次迭代。
 
 | 文件 | 说明 |
 | --- | --- |
@@ -45,7 +101,7 @@ python scripts/rsl_rl/train.py --headless --num_envs 4 --max_iterations 2
 - deep_clear：回球 73.6%、摔倒 89–96%。这是当前主要短板——深高远球落点在 −6.4~−5.2 m，接球方需后退 1.55–2.6 m，超出约 1.2 m/s 的步速；
 - 3 万回合升级窗口：return 0.765（门槛 0.73）、fall 0.354（门槛 0.10），因此卡在 level 3，训练在 5200 次迭代停止。
 
-训练配置、课程状态与 TensorBoard 记录见 `results/hit_move_v2_5200/`；评测结果 JSON、球型目录与演示视频在 `artifacts/`（视频：`artifacts/hit_move_1250_20rallies.mp4`）。
+原训练环境的配置、课程状态与 TensorBoard 记录见 `results/hit_move_v2_5200/`；评测结果 JSON、球型目录与演示视频在 `artifacts/`（视频：`artifacts/hit_move_1250_20rallies.mp4`）。
 
 评测最终模型：
 

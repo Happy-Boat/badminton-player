@@ -29,13 +29,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
 import h5py  # noqa: F401  (before Isaac Sim: see tools/render_rallies.py)
-
 from isaaclab.app import AppLauncher
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,12 +59,11 @@ sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
-import gymnasium as gym
-import torch
-from isaaclab_tasks.utils.hydra import hydra_task_config
-
-import badmintonlab_game.tasks  # noqa: F401
-from badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env_cfg import apply_stage
+import badmintonlab_game.tasks  # noqa: E402, F401
+import gymnasium as gym  # noqa: E402
+import torch  # noqa: E402
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env_cfg import apply_stage  # noqa: E402
+from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 
 class FrozenPolicy:
@@ -88,6 +85,11 @@ class FrozenPolicy:
 
     @torch.inference_mode()
     def __call__(self, obs: torch.Tensor) -> torch.Tensor:
+        width = self.mean.shape[-1]
+        if obs.shape[-1] == width + 8:
+            obs = obs[:, :width]  # legacy actor on a planned court
+        if obs.shape[-1] != width:
+            raise ValueError(f"Checkpoint expects {width} observations, court supplies {obs.shape[-1]}.")
         x = (obs.to(self.device, non_blocking=True) - self.mean) / self.denom
         for index, (w, b) in enumerate(self.layers):
             x = x @ w.t() + b
@@ -99,12 +101,19 @@ class FrozenPolicy:
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg, _agent_cfg) -> None:
     apply_stage(env_cfg, args_cli.stage)
+    env_cfg.interception_spawn_assist = False
+    env_cfg.curriculum_window = 10**15
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = args_cli.seed
     if args_cli.device is not None:
         env_cfg.sim.device = args_cli.device
     state_path = Path(args_cli.curriculum_state)
-    env_cfg.curriculum_state_path = str(state_path) if state_path.is_file() else None
+    if args_cli.level >= 0:
+        if not env_cfg.curriculum_plan or args_cli.level >= len(env_cfg.curriculum_plan):
+            raise ValueError(f"Invalid level {args_cli.level} for stage {args_cli.stage}.")
+        env_cfg.curriculum_state_path = None
+    else:
+        env_cfg.curriculum_state_path = str(state_path) if state_path.is_file() else None
     # Play only the newest unlocked level: older-level replay would blur which
     # distribution the score refers to.
     env_cfg.curriculum_replay_previous = 0.0
@@ -134,8 +143,11 @@ def main(env_cfg, _agent_cfg) -> None:
     score = torch.zeros((n, 2), dtype=torch.long, device=device)
     lengths: list[int] = []
     rally_age = torch.zeros(n, dtype=torch.long, device=device)
-    decisive = [0]
-    draws = [0]
+    decisive = 0
+    draws = 0
+    serves = torch.zeros((2, 4), dtype=torch.long, device=device)
+    falls = torch.zeros(2, dtype=torch.long, device=device)
+    opening_returns = torch.zeros(2, dtype=torch.long, device=device)
 
     steps = 0
     start = time.perf_counter()
@@ -155,6 +167,18 @@ def main(env_cfg, _agent_cfg) -> None:
             done = (terminated | truncated) & (rallies < args_cli.num_rallies)
             ids = done.nonzero(as_tuple=False).flatten()
             if ids.numel() > 0:
+                if env_cfg.planned_interception:
+                    terminal = extras["serve_final"]
+                    selected = done[(terminated | truncated).nonzero(as_tuple=False).flatten()]
+                    falls += terminal["falls"][selected].sum(dim=0)
+                    opening = terminal["active"] & selected
+                    for side in (0, 1):
+                        server = opening & (terminal["server"] == side)
+                        serves[side, 0] += server.sum()
+                        serves[side, 1] += (server & terminal["hit_legal"][:, side]).sum()
+                        serves[side, 2] += (server & terminal["success"]).sum()
+                        serves[side, 3] += (server & terminal["verified"]).sum()
+                        opening_returns[side] += (opening & ~server & terminal["opening_return"]).sum()
                 winners = extras["rally_winner"][ids]
                 resolved = extras["rally_resolved"][ids]
                 for row in range(ids.numel()):
@@ -163,9 +187,9 @@ def main(env_cfg, _agent_cfg) -> None:
                     lengths.append(int(rally_age[idx].item()))
                     if bool(resolved[row]) and winner >= 0:
                         score[idx, winner] += 1
-                        decisive[0] += 1
+                        decisive += 1
                     else:
-                        draws[0] += 1
+                        draws += 1
                 rallies[ids] += 1
                 rally_age[ids] = 0
 
@@ -195,20 +219,28 @@ def main(env_cfg, _agent_cfg) -> None:
         "spawn_x": list(env_cfg.spawn_x_range),
         "spawn_y": list(env_cfg.spawn_y_range),
         "num_envs": n,
-        "rallies": total,
+        "rallies": total + draws,
+        "complete": bool((rallies >= args_cli.num_rallies).all()),
         "score_player0": p0,
         "score_player1": p1,
         "player1_win_rate": p1 / max(total, 1),
-        "player1_win_rate_incl_draws": p1 / max(total + draws[0], 1),
-        "draw_rate": draws[0] / max(total + draws[0], 1),
-        "decisive_episodes": decisive[0],
-        "draw_episodes": draws[0],
+        "player1_win_rate_incl_draws": p1 / max(total + draws, 1),
+        "draw_rate": draws / max(total + draws, 1),
+        "decisive_episodes": decisive,
+        "draw_episodes": draws,
         "mean_rally_steps": sum(lengths) / max(len(lengths), 1),
         "mean_rally_seconds": sum(lengths) / max(len(lengths), 1) * float(raw.step_dt),
         "control_steps": steps,
         "wall_seconds": elapsed,
         "seed": args_cli.seed,
     }
+    if env_cfg.planned_interception:
+        summary["falls_by_side"] = falls.cpu().tolist()
+        summary["return_of_serve_by_side"] = opening_returns.cpu().tolist()
+        summary["serves_by_side"] = [
+            dict(zip(("attempted", "height_legal_contact", "crossed_net", "verified"), row))
+            for row in serves.cpu().tolist()
+        ]
     print(json.dumps(summary, indent=2))
     if args_cli.output is not None:
         args_cli.output.parent.mkdir(parents=True, exist_ok=True)

@@ -8,7 +8,9 @@
 import argparse
 import math
 import os
+import shutil
 import sys
+import time
 from datetime import datetime
 from inspect import signature
 
@@ -16,11 +18,14 @@ from isaaclab.app import AppLauncher
 
 import cli_args
 
+started_at = time.monotonic()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badminton task.")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of two-player courts.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
 parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
+parser.add_argument("--time-budget-hours", type=float, default=None, help="Wall time per training invocation.")
+parser.add_argument("--warm-start", help="Load a legacy or planned MLP actor and critic with a fresh optimizer.")
 parser.add_argument(
     "--reset-noise",
     action="store_true",
@@ -46,7 +51,7 @@ parser.add_argument(
 parser.add_argument(
     "--stage",
     type=str,
-    default="selfplay",
+    default="planned_receive",
     choices=(
         "stand",
         "walk",
@@ -76,6 +81,8 @@ parser.add_argument(
         "receive",
         "coop",
         "selfplay",
+        "planned_receive",
+        "planned_match",
     ),
     help="Curriculum stage preset.",
 )
@@ -140,6 +147,14 @@ parser.add_argument(
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.time_budget_hours is not None and (
+    not math.isfinite(args_cli.time_budget_hours) or args_cli.time_budget_hours <= 0 or args_cli.distributed
+):
+    parser.error("--time-budget-hours requires a positive finite duration and a single training process")
+if args_cli.warm_start and (
+    args_cli.stage not in ("planned_receive", "planned_match") or args_cli.resume or args_cli.checkpoint
+):
+    parser.error("--warm-start requires a planned stage and cannot be combined with --resume or --checkpoint")
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
@@ -164,10 +179,55 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapp
     SharedPolicyVecEnvWrapper,
 )
 
-from common import prepare_agent_cfg
+from common import load_interception_warmstart, prepare_agent_cfg
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+
+
+class TrainingBudgetReached(Exception):
+    """Stop between policy updates when the wall-time budget expires."""
+
+
+def learn_until(runner, max_iterations: int, deadline: float) -> None:
+    update = runner.alg.update
+    step = runner.env.step
+    updates = 0
+
+    def check_budget() -> None:
+        if time.monotonic() >= deadline:
+            raise TrainingBudgetReached
+
+    def bounded_step(actions):
+        check_budget()
+        return step(actions)
+
+    def bounded_update():
+        nonlocal updates
+        check_budget()
+        losses = update()
+        updates += 1
+        return losses
+
+    if time.monotonic() >= deadline:
+        print("[INFO] Time budget expired before training began.", flush=True)
+        return
+    runner.alg.update = bounded_update
+    runner.env.step = bounded_step
+    try:
+        runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
+    except TrainingBudgetReached:
+        if updates:
+            path = os.path.join(runner.log_dir, f"model_{runner.current_learning_iteration}.pt")
+            tmp = f"{path}.tmp"
+            runner.save(tmp)
+            os.replace(tmp, path)
+            print(f"[INFO] Time budget exhausted after {updates} updates; saved {path}", flush=True)
+        else:
+            print("[INFO] Time budget expired before the first policy update.", flush=True)
+    finally:
+        runner.alg.update = update
+        runner.env.step = step
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -218,8 +278,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             for name in ("track", "move_dir", "sprint"):
                 getattr(rewards, name).params["stop_after_first_hit"] = True
     if args_cli.freeze_curriculum:
-        env_cfg.curriculum_enabled = False
+        env_cfg.curriculum_window = 10**15
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
+    if env_cfg.planned_interception and args_cli.experiment_name is None:
+        agent_cfg.experiment_name = args_cli.stage
     if args_cli.learning_rate is not None:
         agent_cfg.algorithm.learning_rate = args_cli.learning_rate
     if args_cli.num_envs is not None:
@@ -239,7 +301,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     env_cfg.curriculum_state_path = (
-        None if args_cli.freeze_curriculum else os.path.join(log_root, "curriculum_state.json")
+        None if args_cli.freeze_curriculum or args_cli.unlock_curriculum
+        else os.path.join(log_root, "curriculum_state.json")
     )
     resume_path = None
     if agent_cfg.resume:
@@ -253,6 +316,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         run_name += f"_{agent_cfg.run_name}"
     log_dir = os.path.join(log_root, run_name)
     env_cfg.log_dir = log_dir
+    if env_cfg.planned_interception and env_cfg.curriculum_state_path:
+        env_cfg.curriculum_state_path = os.path.join(log_dir, "curriculum_state.json")
+        if resume_path:
+            previous_state = os.path.join(os.path.dirname(resume_path), "curriculum_state.json")
+            if os.path.isfile(previous_state):
+                os.makedirs(log_dir, exist_ok=True)
+                shutil.copyfile(previous_state, env_cfg.curriculum_state_path)
     print(f"[INFO] Logging experiment in: {log_dir}")
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
@@ -282,6 +352,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
             runner.add_git_repo_to_log(__file__)
+        if args_cli.warm_start:
+            warm_start = retrieve_file_path(args_cli.warm_start)
+            load_interception_warmstart(runner, warm_start)
+            print(f"[INFO] Warm-started actor and critic from {warm_start}", flush=True)
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             if args_cli.reset_optimizer:
@@ -312,7 +386,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             print(f"[INFO] Reset action noise std to {args_cli.noise_std}")
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-        runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+        if args_cli.time_budget_hours is None:
+            runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+        else:
+            learn_until(runner, agent_cfg.max_iterations, started_at + 3600 * args_cli.time_budget_hours)
     finally:
         env.close()
 

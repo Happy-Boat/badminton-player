@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import torch
 
@@ -39,6 +40,9 @@ TARGET_Y_LIMIT = 2.0
 MIN_CROSS_TO_LAND = 0.9
 # The racket-height contact point the policy's observation and shaping use.
 INTERCEPT_HEIGHT = 1.6
+POLICY_INTERCEPTION_SPEED = 1.55
+SERVE_SPAWN_X = (3.13, 3.43)
+SERVE_SPAWN_Y = (0.11, 0.33)
 LAUNCH_POOL_SIZE = 4096
 # Physics substep used by the scene; pools are sampled under the coarser
 # validation step and re-checked here before they enter the reset event.
@@ -229,11 +233,180 @@ def integrate(pos: torch.Tensor, vel: torch.Tensor, drag_k: torch.Tensor, mass: 
     return torch.stack(trajectory, dim=0)
 
 
+class InterceptionPlan(NamedTuple):
+    contact: torch.Tensor
+    stance: torch.Tensor
+    time: torch.Tensor
+    travel: torch.Tensor
+    budget: torch.Tensor
+    best_slack: torch.Tensor
+    valid: torch.Tensor
+
+    @property
+    def reachable(self) -> torch.Tensor:
+        return self.valid & (self.travel <= self.budget)
+
+
+def predict_flight(
+    pos: torch.Tensor, vel: torch.Tensor, drag_k: torch.Tensor, mass: float, dt: float, steps: int
+) -> torch.Tensor:
+    """Roll out gravity and quadratic drag using symmetric split steps.
+
+    The drag-only velocity update is exact. High initial speeds therefore do
+    not incur the large distance loss of the old coarse explicit Euler step.
+    """
+    gravity_half_step = pos.new_tensor(GRAVITY) * (0.5 * dt)
+    drag_step = (drag_k / mass) * dt
+    trajectory = [pos]
+    for _ in range(steps):
+        before = vel + gravity_half_step
+        decay = drag_step * torch.linalg.vector_norm(before, dim=-1, keepdim=True)
+        # Analytic displacement during the drag substep, with its zero-drag limit.
+        factor = torch.where(decay > 1e-5, torch.log1p(decay) / decay.clamp_min(1e-5), 1.0 - decay / 2)
+        pos = pos + dt * before * factor
+        vel = before / (1.0 + decay) + gravity_half_step
+        trajectory.append(pos)
+    return torch.stack(trajectory)
+
+
+def plan_intercept(
+    pos: torch.Tensor,
+    vel: torch.Tensor,
+    root_xy: torch.Tensor,
+    root_velocity: torch.Tensor,
+    drag_k: torch.Tensor,
+    mass: float = NOMINAL_MASS,
+    *,
+    serving: torch.Tensor,
+    speed_limit: float,
+    dt: float = 0.04,
+    steps: int = 75,
+    acceleration: float = 3.0,
+) -> InterceptionPlan:
+    """Choose a contact, strike stance and deadline on the receiver's half.
+
+    All positions are court-local, with the receiver at negative x. The travel
+    envelope is a gait model with finite acceleration and a swing preparation
+    allowance. Its slack ranks contacts and estimates curriculum difficulty.
+    """
+    trajectory = predict_flight(pos, vel, drag_k, mass, dt, steps)
+    samples = trajectory[1:]
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    crossings = (trajectory[:-1, :, 0] > 0.0) & (samples[..., 0] <= 0.0)
+    first_cross = crossings.to(torch.int32).argmax(dim=0)
+    before, after = trajectory[first_cross, rows], samples[first_cross, rows]
+    fraction = (before[:, 0] / (before[:, 0] - after[:, 0]).clamp_min(1e-6)).clamp(0.0, 1.0)
+    crossing = before + fraction[:, None] * (after - before)
+    net_height = 1.524 + 0.026 * (crossing[:, 1].abs() / 3.05).clamp(max=1.0)
+    net_ok = (pos[:, 0] <= 0.0) | (crossings.any(dim=0) & (crossing[:, 2] >= net_height))
+    above_floor = (trajectory[..., 2] > LANDING_HEIGHT).cummin(dim=0).values[1:]
+
+    # Front-facing swing and side-on overhead preparation are different
+    # contact geometries. The second lets the torso remain farther forward
+    # when retreating for a high clear; it needs additional preparation time.
+    height = samples[..., 2]
+    forward = (0.45 - 0.20 * (height - 1.0)).clamp(0.25, 0.55)
+    forward = torch.where(serving, 0.73, forward)
+    lateral = torch.where(serving, -0.22, torch.full_like(height, -0.20))
+    stance_front = samples[..., :2] - torch.stack((forward, lateral), dim=-1)
+    stance_overhead = samples[..., :2] - pos.new_tensor((-0.10, -0.24))
+    stance = torch.cat((stance_front, stance_overhead), dim=0)
+    stance = torch.stack(
+        (stance[..., 0].clamp(-HALF_LENGTH + 0.20, -0.30), stance[..., 1].clamp(-2.70, 2.70)), dim=-1
+    )
+    points = samples.repeat(2, 1, 1)
+    times = torch.arange(1, steps + 1, device=pos.device, dtype=pos.dtype)[:, None] * dt
+    times = times.repeat(2, 1)
+    overhead = torch.arange(2 * steps, device=pos.device)[:, None] >= steps
+    x, y, z = points.unbind(dim=-1)
+    displacement = stance - root_xy
+    travel = torch.linalg.vector_norm(displacement, dim=-1)
+    direction = displacement / travel.clamp_min(1e-6).unsqueeze(-1)
+    along = (direction * root_velocity).sum(dim=-1).clamp(-speed_limit, speed_limit)
+    available = (times - 0.10 - 0.05 * overhead).clamp_min(0.0)
+    accelerating = torch.minimum(available, (speed_limit - along) / acceleration)
+    budget = (
+        (along + 0.5 * acceleration * accelerating) * accelerating
+        + speed_limit * (available - accelerating)
+    ).clamp_min(0.0) + 0.12
+    max_height = torch.where(serving, 1.13, 1.82)
+    desired_height = torch.where(serving, 0.85, 1.35)
+    physical = (
+        net_ok
+        & above_floor.repeat(2, 1)
+        & (x <= -0.10)
+        & (x >= -HALF_LENGTH - 0.10)
+        & (y.abs() <= SINGLES_HALF_WIDTH + 0.15)
+        & (z >= 0.40)
+        & (z <= max_height)
+        & (~overhead | ((z >= 1.42) & ~serving))
+    )
+    score = (
+        6.0 * (travel - budget).clamp_min(0.0)
+        + 0.40 * travel
+        + 0.30 * (z - desired_height).abs()
+        + 0.20 * times
+        + 0.08 * overhead
+    )
+    feasible = physical & (travel <= budget)
+    candidates = torch.where(feasible.any(dim=0), feasible, physical)
+    idx = score.masked_fill(~candidates, torch.inf).argmin(dim=0)
+    valid = physical[idx, rows]
+    contact = torch.where(valid[:, None], points[idx, rows], pos)
+    goal = torch.where(valid[:, None], stance[idx, rows], root_xy)
+    zero = torch.zeros_like(travel[0])
+    return InterceptionPlan(
+        contact,
+        goal,
+        torch.where(valid, times[idx, 0], zero),
+        torch.where(valid, travel[idx, rows], zero),
+        torch.where(valid, budget[idx, rows], zero),
+        torch.where(valid, (budget - travel).masked_fill(~physical, -torch.inf).amax(dim=0), zero),
+        valid,
+    )
+
+
+
+def plan_intercept_world(pos, vel, root, root_vel, receiver, last_hitter, drag_k) -> InterceptionPlan:
+    """Select the receiver and mirror the calculation back to court coordinates."""
+    rows = torch.arange(pos.shape[0], device=pos.device)
+    sign = (1 - 2 * receiver)[:, None]
+    mirror = torch.cat((sign, sign, torch.ones_like(sign)), dim=-1)
+    plan = plan_intercept(
+        pos * mirror, vel * mirror, root[rows, receiver] * sign, root_vel[rows, receiver] * sign,
+        drag_k, serving=last_hitter < 0, speed_limit=POLICY_INTERCEPTION_SPEED,
+    )
+    return InterceptionPlan(
+        plan.contact * mirror, plan.stance * sign, plan.time, plan.travel, plan.budget, plan.best_slack, plan.valid
+    )
+
+
+def recovery_position(contact, valid, side: int) -> torch.Tensor:
+    """Cover the center, with a small bias toward the opponent's contact."""
+    sign = 1 - 2 * side
+    opponent_depth = (sign * contact[:, 0] - 3.35).clamp(-1.5, 1.5)
+    depth = 3.35 + 0.25 * torch.where(valid, opponent_depth, 0.0)
+    y = torch.where(valid, 0.35 * contact[:, 1], 0.0).clamp(-0.75, 0.75)
+    return torch.stack((-depth * sign, y), dim=-1)
+
+
+def interception_features(root, side, receiver, contact, stance, time, slack, valid) -> torch.Tensor:
+    """The eight added actor features in both training and submission."""
+    sign = 1 - 2 * side
+    active = (receiver == side) & valid
+    goal = torch.where(active[:, None], stance, recovery_position(contact, valid, side))
+    stance_delta = (sign * (goal - root[:, :2])).clamp(-7.0, 7.0)
+    relative = contact - root
+    delta = torch.cat((sign * relative[:, :2], relative[:, 2:]), dim=-1)
+    delta = torch.where(active[:, None], delta, 0.0)
+    timing = torch.where(active[:, None], torch.stack((time, slack.clamp(-2.0, 2.0)), dim=-1), 0.0)
+    return torch.cat((stance_delta, delta, timing, active[:, None].float()), dim=-1)
+
+
 def _flight_summary(trajectory: torch.Tensor, dt: float):
     """Net crossing, landing and flight timing of a canonical-frame flight."""
     steps = trajectory.shape[0]
     x = trajectory[:, :, 0]
-    y = trajectory[:, :, 1]
     z = trajectory[:, :, 2]
     rows = torch.arange(trajectory.shape[1], device=trajectory.device)
 

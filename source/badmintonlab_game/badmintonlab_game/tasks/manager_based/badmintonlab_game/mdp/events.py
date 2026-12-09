@@ -12,7 +12,7 @@ from isaaclab.sim.utils import bind_physics_material
 from isaaclab.utils.math import quat_from_euler_xyz
 from isaacsim.core.utils.stage import get_current_stage
 
-from .shuttle import SHOT_INDEX, resolve_shot, sample_launch, sample_shot
+from .shuttle import SHOT_INDEX, plan_intercept, resolve_shot, sample_launch, sample_shot
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -472,7 +472,7 @@ def reset_shuttle_for_stage(
                     yaw_off = float(getattr(env.cfg, "serve_yaw", 0.0))
                     yaw_spread = (
                         0.12
-                        if getattr(env.cfg, "stage", "") == "serve_rally"
+                        if getattr(env.cfg, "stage", "") in ("serve_rally", "planned_match")
                         else 0.02
                     )
                     yaw = base_yaw + side_sign * yaw_off + torch.empty(
@@ -509,7 +509,7 @@ def reset_shuttle_for_stage(
                                     robot,
                                     s_ids[side_rows],
                                 )
-                            if stage_name in ("serve_rally", "match_serve"):
+                            if stage_name in ("serve_rally", "match_serve", "planned_match"):
                                 recv_rows = receiver == side
                                 if bool(recv_rows.any()):
                                     # Evaluator geometry: the receiver waits at
@@ -708,13 +708,32 @@ def reset_shuttle_for_stage(
                                 root_x = intercept[:, 0] + (root_x - intercept[:, 0]) * scale
                                 root_y = intercept[:, 1] + (root_y - intercept[:, 1]) * scale
 
+                        opponent_xy = -torch.stack((root_x, root_y), dim=-1)
+                        assist = float(level_spec.get("assist_fraction", 0.0))
+                        if env.cfg.interception_spawn_assist and assist > 0:
+                            mirror = side_sign[:, None]
+                            root = torch.stack((root_x, root_y), dim=-1) * mirror
+                            pos = start - env.scene.env_origins[ids]
+                            plan = plan_intercept(
+                                torch.cat((mirror * pos[:, :2], pos[:, 2:]), dim=-1),
+                                torch.cat((mirror * velocity[:, :2], velocity[:, 2:]), dim=-1),
+                                root, torch.zeros_like(root), env.shuttle_drag_estimate[ids],
+                                float(env.cfg.shuttle_mass), serving=torch.zeros_like(receivers, dtype=torch.bool),
+                                speed_limit=env.cfg.interception_speed,
+                            )
+                            use = plan.valid & (torch.rand(n_rows, device=device) < assist)
+                            scale = (0.75 * plan.budget / plan.travel.clamp_min(1e-6)).clamp(max=1.0)
+                            adjusted = plan.stance + scale[:, None] * (root - plan.stance)
+                            root = torch.where(use[:, None], adjusted, root) * mirror
+                            root_x, root_y = root.unbind(dim=-1)
+
                         robots = getattr(env, "_robots", None)
                         if robots is not None:
                             z = torch.full((n_rows,), 0.70, device=device, dtype=dtype)
                             for side, robot in enumerate(robots):
                                 is_recv = receivers == side
-                                px = torch.where(is_recv, root_x, -root_x)
-                                py = torch.where(is_recv, root_y, -root_y)
+                                px = torch.where(is_recv, root_x, opponent_xy[:, 0])
+                                py = torch.where(is_recv, root_y, opponent_xy[:, 1])
                                 base_yaw = 0.0 if side == 0 else math.pi
                                 yaw = torch.full(
                                     (n_rows,), base_yaw, device=device, dtype=dtype

@@ -16,6 +16,7 @@ import cli_args
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badminton task.")
+parser.add_argument("--stage", default=None, help="Training preset used by the checkpoint.")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of two-player courts.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
 parser.add_argument("--real-time", action="store_true", help="Pace playback to simulation time.")
@@ -41,6 +42,7 @@ from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import badmintonlab_game.tasks  # noqa: F401
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env_cfg import apply_stage
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import SharedPolicyVecEnvWrapper
 
 from common import load_weights, prepare_agent_cfg
@@ -49,7 +51,13 @@ from common import load_weights, prepare_agent_cfg
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Control both players with the same deterministic policy."""
+    if args_cli.stage:
+        apply_stage(env_cfg, args_cli.stage)
+        env_cfg.interception_spawn_assist = False
+        env_cfg.curriculum_window = 10**15
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
+    if env_cfg.planned_interception and args_cli.experiment_name is None:
+        agent_cfg.experiment_name = args_cli.stage
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = agent_cfg.seed
     if args_cli.device is not None:
