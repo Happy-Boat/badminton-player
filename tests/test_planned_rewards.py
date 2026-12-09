@@ -182,6 +182,22 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
     torch.testing.assert_close(shared_obs["critic"][:, :132], raw_players)
     torch.testing.assert_close(shared_obs["policy"], shared.actor_inputs(raw_players))
 
+    # After a valid own serve its phase flag clears and the exact same
+    # learner seat hands control to the frozen rally partner.
+    split = module.FrozenOpponentVecEnvWrapper(court, paths, specialist="serve", partner_checkpoint=paths[0])
+    split.learner_side[:] = torch.tensor([0, 1, 0])
+    court.obs["player_0"][:, 120:122] = 0.0
+    court.obs["player_1"][:, 120:122] = 0.0
+    court.obs["player_0"][0, 120:122] = 1.0
+    initial_side = split.learner_side.clone()
+    initial = split._agent_obs(court.obs)
+    assert initial["specialist_active"].squeeze(-1).tolist() == [True, False, False]
+    split.step(torch.full((3, 2), 0.15))
+    dispatched = court.actions.view(3, 2, 2)[rows, initial_side]
+    torch.testing.assert_close(dispatched[0], torch.full((2,), 0.15))
+    torch.testing.assert_close(dispatched[1:], torch.tensor([[-0.3, -0.3], [-0.5, -0.5]]))
+    court.obs["player_0"][0, 121] = 0.0
+    assert not split._agent_obs(court.obs)["specialist_active"][0].item()
 
 def test_signed_flight_score_uses_actual_net_clearance_and_airborne_bounds(rewards):
     from test_badminton_mdp.outgoing import outgoing_quality

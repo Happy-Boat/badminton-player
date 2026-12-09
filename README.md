@@ -71,6 +71,37 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 接球、挥拍和对战分开练习的设计参考了 [人形羽毛球分阶段训练](https://arxiv.org/abs/2511.11218)
 与 [多智能体竞争训练](https://arxiv.org/abs/1710.03748)。
 
+### 独立训练发球和回合策略
+
+课程 `play` 接收 `player_cfg.py` 和一个 TorchScript 模型。可将两个独立策略封装在同一个模型文件里。
+用 132 维 `--planned` 配置提交，文件内部按各球场的未归一化观测分派。轮到自己且首拍还未击出时调用
+发球模型。对手发球前、本方发球完成后及后续回合调用回合模型。两套权重和观测归一化各自保留。
+
+先从现有的原生 checkpoint 或 TorchScript 封装基线：
+
+    python scripts/rsl_rl/export_split_policy.py --serve serve_model.pt --rally receive_model.pt --output initial_pair.pt
+
+用原生权重分别热启动，同一个基线对手池也可以替换成多个 TorchScript 对手：
+
+    python scripts/rsl_rl/train.py --headless --stage planned_match --specialist serve \
+        --warm-start serve_model.pt --partner-policy initial_pair.pt --opponent-pool initial_pair.pt \
+        --fast-training --num_envs 1024 --seed 42 --time-budget-hours 4
+
+    python scripts/rsl_rl/train.py --headless --stage planned_match --specialist rally \
+        --warm-start receive_model.pt --partner-policy initial_pair.pt --opponent-pool initial_pair.pt \
+        --fast-training --num_envs 1024 --seed 42 --time-budget-hours 4
+
+两次训练都用课程发球开局并打完整回合。另一阶段由冻结搭档接管，PPO 的动作策略更新只对应
+学习策略实际负责的阶段，价值网络覆盖完整回合。发球专项每回合负责发球，已确认合规的发球额外记 6 点
+训练奖励。回合专项会抽样发球方和接发方。最终以固定对手下的胜率筛选组合。
+
+    python scripts/rsl_rl/export_split_policy.py --serve improved_serve.pt --rally improved_rally.pt --output submission/player.pt
+    python tools/gen_player_cfg.py --planned --output-dir submission
+
+导出原生 124 维策略时默认保留其旧观测，原生 132 维策略默认使用抗对手观测预处理。若专项训练用了
+`--full-opponent-observations`，导出相应原生权重时用 `--serve-observations full` 或
+`--rally-observations full`。已导出的 TorchScript 沿用其内置预处理。
+
 ### 复用旧发球和接球权重
 
 `--warm-start` 接受本项目 124 维或 132 维的原生 RSL-RL MLP checkpoint，加载 actor

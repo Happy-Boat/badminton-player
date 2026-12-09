@@ -78,7 +78,7 @@ class ActionClamp(nn.Module):
         return actions.clamp(-self.limit, self.limit)
 
 
-def opponent_projection() -> nn.Module:
+def portable_actor_inputs():
     # Load the tensor-only module without initializing the Isaac Lab package.
     path = (
         Path(__file__).resolve().parents[2]
@@ -87,15 +87,16 @@ def opponent_projection() -> nn.Module:
     spec = importlib.util.spec_from_file_location("badminton_actor_inputs", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.OpponentInvariantObservation()
+    return module
 
 
-def export(
-    checkpoint: Path, output: Path, activation: str, clip_actions: float, *, opponent_invariant: bool | None = None
-) -> None:
-    checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    state_dict = checkpoint_data.get("model_state_dict", checkpoint_data)
-    policy = build_policy(state_dict, activation)
+def opponent_projection() -> nn.Module:
+    return portable_actor_inputs().OpponentInvariantObservation()
+
+
+def native_export_actor(checkpoint: Path, activation: str, clip_actions: float, opponent_invariant: bool | None):
+    checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    policy = build_policy(checkpoint_data.get("model_state_dict", checkpoint_data), activation)
     obs_dim = policy.actor[0].in_features
     if opponent_invariant is None:
         opponent_invariant = obs_dim == 132
@@ -103,6 +104,15 @@ def export(
     module = nn.Sequential(
         actor_inputs, policy.actor_obs_normalizer, policy.actor, ActionClamp(clip_actions)
     ).eval()
+    return module, obs_dim, policy.actor[-1].out_features, opponent_invariant
+
+
+def export(
+    checkpoint: Path, output: Path, activation: str, clip_actions: float, *, opponent_invariant: bool | None = None
+) -> None:
+    module, obs_dim, action_dim, opponent_invariant = native_export_actor(
+        checkpoint, activation, clip_actions, opponent_invariant
+    )
     scripted = torch.jit.script(module)
 
     with torch.inference_mode():
@@ -123,7 +133,7 @@ def export(
         sample = reloaded(torch.zeros(3, obs_dim))
     print(f"[INFO] actor obs dim: {obs_dim}")
     print(f"[INFO] opponent-independent actor: {opponent_invariant}")
-    print(f"[INFO] action dim: {policy.actor[-1].out_features}")
+    print(f"[INFO] action dim: {action_dim}")
     print(f"[INFO] action clamp: +/-{clip_actions}")
     print(f"[INFO] saved: {output}")
     print(f"[INFO] reloaded output shape: {tuple(sample.shape)}")

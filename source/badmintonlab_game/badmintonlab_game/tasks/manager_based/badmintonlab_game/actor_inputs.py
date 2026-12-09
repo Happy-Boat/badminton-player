@@ -4,6 +4,30 @@ import torch
 from torch import nn
 
 
+def own_serve(raw: torch.Tensor) -> torch.Tensor:
+    """The legacy prefix ends in four match flags, starting with turn and serve."""
+    return (raw[..., 120] > 0.5) & (raw[..., 121] > 0.5)
+
+
+class SplitPolicy(nn.Module):
+    """Select one deterministic specialist per court from its unnormalized flags."""
+
+    def __init__(self, serve: nn.Module, rally: nn.Module, serve_width: int, rally_width: int):
+        super().__init__()
+        self.serve = serve
+        self.rally = rally
+        self.serve_width = serve_width
+        self.rally_width = rally_width
+
+    def forward(self, raw: torch.Tensor) -> torch.Tensor:
+        if raw.ndim != 2 or raw.shape[-1] != 132:
+            raise ValueError("Split policies require batched 132-feature planned observations.")
+        serving = own_serve(raw)
+        serve_action = self.serve(raw[:, :self.serve_width])
+        rally_action = self.rally(raw[:, :self.rally_width])
+        return torch.where(serving[:, None], serve_action, rally_action)
+
+
 class OpponentInvariantObservation(nn.Module):
     """Keep the observation wire format while removing opponent shortcuts."""
 

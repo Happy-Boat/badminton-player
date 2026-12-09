@@ -29,6 +29,8 @@ parser.add_argument("--warm-start", help="Load a native MLP actor and compatible
 parser.add_argument("--serve-teacher", help="Native MLP checkpoint or TorchScript expert for opening serves.")
 parser.add_argument("--receive-teacher", help="Native MLP checkpoint or TorchScript expert for ball-machine returns.")
 parser.add_argument("--teacher-updates", type=int, default=300, help="PPO updates over which teacher guidance decays.")
+parser.add_argument("--specialist", choices=("serve", "rally"), help="Fine-tune only one phase in full serve-start matches.")
+parser.add_argument("--partner-policy", help="Frozen TorchScript policy that plays the learner's other phase.")
 parser.add_argument(
     "--reset-noise",
     action="store_true",
@@ -191,6 +193,13 @@ if args_cli.opponent_pool and (
     args_cli.stage != "planned_match" or args_cli.frozen_opponent or args_cli.serve_return_data
 ):
     parser.error("--opponent-pool uses planned_match with normal serving and receiving roles")
+if args_cli.specialist:
+    if (args_cli.stage != "planned_match" or not args_cli.partner_policy or not args_cli.opponent_pool
+            or args_cli.accelerated or args_cli.serve_teacher or args_cli.receive_teacher
+            or args_cli.unlock_curriculum or args_cli.planned_rewards == "legacy"):
+        parser.error("Specialists require planned_match, --partner-policy, an opponent pool, and dense or outcome rewards.")
+elif args_cli.partner_policy:
+    parser.error("--partner-policy requires --specialist")
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
@@ -219,6 +228,7 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapp
 
 from common import load_interception_warmstart, prepare_agent_cfg
 from skill_transfer import OpeningSkillTransfer
+from specialist_training import mask_inactive_policy_actions
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -273,6 +283,12 @@ def learn_until(runner, max_iterations: int, deadline: float) -> None:
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
     apply_stage(env_cfg, args_cli.stage, planned_rewards=args_cli.planned_rewards)
+    if args_cli.specialist:
+        env_cfg.curriculum_plan = env_cfg.curriculum_plan[-1:]
+        env_cfg.shuttle_mode_probs = (0.0, 0.0, 1.0)
+        if args_cli.specialist == "serve":
+            env_cfg.rewards.serve_legal.weight = 6.0
+            env_cfg.player_1_rewards.serve_legal.weight = 6.0
     env_cfg.fast_training = args_cli.fast_training
     env_cfg.opponent_invariant_actor &= not args_cli.full_opponent_observations
     env_cfg.independent_feed_opponent = env_cfg.opponent_invariant_actor
@@ -340,6 +356,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         print(f"[INFO] Outcome rewards use the PPO discount {env_cfg.planned_reward_gamma:.6f}.", flush=True)
     if env_cfg.planned_interception and args_cli.experiment_name is None:
         agent_cfg.experiment_name = args_cli.stage
+        if args_cli.specialist:
+            agent_cfg.experiment_name += f"_{args_cli.specialist}"
     if args_cli.learning_rate is not None:
         agent_cfg.algorithm.learning_rate = args_cli.learning_rate
     if args_cli.num_envs is not None:
@@ -359,7 +377,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     env_cfg.curriculum_state_path = (
-        None if args_cli.freeze_curriculum or args_cli.unlock_curriculum
+        None if args_cli.freeze_curriculum or args_cli.unlock_curriculum or args_cli.specialist
         else os.path.join(log_root, "curriculum_state.json")
     )
     resume_path = None
@@ -395,7 +413,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             )
         if args_cli.opponent_pool:
             paths = [retrieve_file_path(path) for path in args_cli.opponent_pool]
-            env = FrozenOpponentVecEnvWrapper(env, paths, clip_actions=agent_cfg.clip_actions)
+            partner = retrieve_file_path(args_cli.partner_policy) if args_cli.partner_policy else None
+            env = FrozenOpponentVecEnvWrapper(
+                env, paths, clip_actions=agent_cfg.clip_actions,
+                specialist=args_cli.specialist, partner_checkpoint=partner,
+            )
             print(f"[INFO] Frozen opponent pool: {len(paths)} policies, {env.num_envs} learners per step.")
         elif args_cli.frozen_opponent:
             env = FrozenOpponentVecEnvWrapper(
@@ -412,6 +434,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             env = SharedPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
             print(f"[INFO] Self-play: {env.court_count} courts, {env.num_envs} player samples per step.")
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+        if args_cli.specialist:
+            mask_inactive_policy_actions(runner.alg.policy)
         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
             runner.add_git_repo_to_log(__file__)
         if args_cli.warm_start:

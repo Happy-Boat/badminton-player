@@ -7,7 +7,7 @@ import torch
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
-from .actor_inputs import OpponentInvariantObservation
+from .actor_inputs import OpponentInvariantObservation, own_serve
 
 
 class SharedPolicyVecEnvWrapper(VecEnv):
@@ -93,6 +93,8 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         opponent_checkpoint: str | list[str],
         clip_actions: float | None = None,
         leg_action_scale: float = 1.0,
+        specialist: str | None = None,
+        partner_checkpoint: str | None = None,
     ):
         self.env = env
         self.clip_actions = clip_actions
@@ -102,6 +104,7 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         self.num_actions = self.unwrapped.single_agent_action_dim
         self.max_episode_length = self.unwrapped.max_episode_length
         self.pool_mode = isinstance(opponent_checkpoint, list)
+        self.specialist = specialist
         self.actor_inputs = (
             OpponentInvariantObservation().to(self.device)
             if getattr(self.cfg, "opponent_invariant_actor", False) else None
@@ -122,6 +125,12 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         self.learner_side = self._receiver_side()
         self._opponent_index = torch.zeros_like(self.learner_side)
         sample = obs["player_0"][:1]
+        self.partner = None
+        if specialist is not None:
+            if specialist not in ("serve", "rally") or not self.pool_mode or partner_checkpoint is None:
+                raise ValueError("Specialist training requires a frozen partner and an opponent pool.")
+            self.partner = torch.jit.load(partner_checkpoint, map_location=self.device).eval()
+            self.partner_width = self._opponent_width(self.partner, sample, partner_checkpoint)
         self._opponent_widths = (
             [self._opponent_width(policy, sample, path) for policy, path in zip(self.opponents, paths)]
             if self.pool_mode else [sample.shape[-1]]
@@ -159,6 +168,8 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         raw = self.unwrapped
         practice_owner = torch.where(raw.serve_active[rows], raw.serve_server[rows], raw.initial_hitter[rows])
         self.learner_side[rows] = torch.where(raw._shuttle_level[rows] < 0, practice_owner, side)
+        if self.specialist == "serve":
+            self.learner_side[rows] = torch.where(raw.serve_active[rows], raw.serve_server[rows], side)
         self._opponent_index[rows] = torch.randint(len(self.opponents), (rows.numel(),), device=self.device)
 
     @torch.inference_mode()
@@ -198,7 +209,28 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         else:
             critic = raw
         policy = self.actor_inputs(raw) if self.actor_inputs is not None else raw
-        return TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
+        values = {"policy": policy, "critic": critic}
+        if self.specialist is not None:
+            values["specialist_active"] = self._specialist_active(raw)[:, None]
+        return TensorDict(values, batch_size=[self.num_envs])
+
+    def _specialist_active(self, raw: torch.Tensor) -> torch.Tensor:
+        serving = own_serve(raw)
+        return serving if self.specialist == "serve" else ~serving
+
+    @torch.inference_mode()
+    def _dispatch_specialist(self, actions: torch.Tensor) -> torch.Tensor:
+        if self.partner is None:
+            return actions
+        raw = self._select(self._raw_obs, self.learner_side, "player_")
+        rows = (~self._specialist_active(raw)).nonzero(as_tuple=True)[0]
+        if rows.numel():
+            actions = actions.clone()
+            fallback = self.partner(raw[rows, :self.partner_width]).to(actions)
+            if self.clip_actions is not None:
+                fallback = fallback.clamp(-self.clip_actions, self.clip_actions)
+            actions[rows] = fallback
+        return actions
 
     def get_observations(self):
         self._raw_obs = self.unwrapped.observation_manager.compute()
@@ -218,6 +250,7 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         actions = actions * self.learner_action_mask
         if actions.shape != (self.num_envs, self.num_actions):
             raise ValueError(f"Expected agent actions {(self.num_envs, self.num_actions)}, got {tuple(actions.shape)}")
+        actions = self._dispatch_specialist(actions)
         learner_side = self.learner_side.clone()
         opponent_side = 1 - learner_side
         opponent_obs = self._select(self._raw_obs, opponent_side, "player_")
