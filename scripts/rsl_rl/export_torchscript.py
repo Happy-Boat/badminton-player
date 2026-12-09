@@ -5,10 +5,8 @@
 
 """Export the deterministic actor of an RSL-RL checkpoint as TorchScript.
 
-The evaluation harness calls the submitted model as ``forward(observations)``
-on raw (un-normalized) observations, so the exported module is
-``Sequential(actor observation normalizer, actor MLP, action clamp)`` with the
-running statistics frozen and the same action post-processing as training.
+The evaluation harness passes raw observations. Planned exports sanitize
+opponent context before the frozen normalizer and actor.
 
 Usage:
     python scripts/rsl_rl/export_torchscript.py \
@@ -19,13 +17,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 from pathlib import Path
 
 import torch
+from rsl_rl.modules import ActorCritic
 from tensordict import TensorDict
 from torch import nn
-
-from rsl_rl.modules import ActorCritic
 
 
 def _linear_indices(state_dict: dict, prefix: str) -> list[int]:
@@ -80,16 +78,33 @@ class ActionClamp(nn.Module):
         return actions.clamp(-self.limit, self.limit)
 
 
-def export(checkpoint: Path, output: Path, activation: str, clip_actions: float) -> None:
+def opponent_projection() -> nn.Module:
+    # Load the tensor-only module without initializing the Isaac Lab package.
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/actor_inputs.py"
+    )
+    spec = importlib.util.spec_from_file_location("badminton_actor_inputs", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.OpponentInvariantObservation()
+
+
+def export(
+    checkpoint: Path, output: Path, activation: str, clip_actions: float, *, opponent_invariant: bool | None = None
+) -> None:
     checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=False)
     state_dict = checkpoint_data.get("model_state_dict", checkpoint_data)
     policy = build_policy(state_dict, activation)
+    obs_dim = policy.actor[0].in_features
+    if opponent_invariant is None:
+        opponent_invariant = obs_dim == 132
+    actor_inputs = opponent_projection() if opponent_invariant else nn.Identity()
     module = nn.Sequential(
-        policy.actor_obs_normalizer, policy.actor, ActionClamp(clip_actions)
+        actor_inputs, policy.actor_obs_normalizer, policy.actor, ActionClamp(clip_actions)
     ).eval()
     scripted = torch.jit.script(module)
 
-    obs_dim = policy.actor[0].in_features
     with torch.inference_mode():
         for batch in (1, 7, 64):
             observations = torch.randn(batch, obs_dim) * 3.0
@@ -107,6 +122,7 @@ def export(checkpoint: Path, output: Path, activation: str, clip_actions: float)
     with torch.inference_mode():
         sample = reloaded(torch.zeros(3, obs_dim))
     print(f"[INFO] actor obs dim: {obs_dim}")
+    print(f"[INFO] opponent-independent actor: {opponent_invariant}")
     print(f"[INFO] action dim: {policy.actor[-1].out_features}")
     print(f"[INFO] action clamp: +/-{clip_actions}")
     print(f"[INFO] saved: {output}")
@@ -119,9 +135,15 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=None, help="Destination .pt (default: next to checkpoint).")
     parser.add_argument("--activation", type=str, default="elu", help="Actor activation used during training.")
     parser.add_argument("--clip-actions", type=float, default=2.0, help="Action clamp used during training.")
+    context = parser.add_mutually_exclusive_group()
+    context.add_argument("--opponent-invariant", action="store_true", default=None,
+                         help="Mask opponent context even for a 124-input checkpoint.")
+    context.add_argument("--full-opponent-observations", action="store_false", dest="opponent_invariant",
+                         help="Export a baseline that still uses opponent context.")
     args = parser.parse_args()
     output = args.output or args.checkpoint.with_name("player_policy.pt")
-    export(args.checkpoint.resolve(), output.resolve(), args.activation, args.clip_actions)
+    export(args.checkpoint.resolve(), output.resolve(), args.activation, args.clip_actions,
+           opponent_invariant=args.opponent_invariant)
 
 
 if __name__ == "__main__":

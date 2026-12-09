@@ -97,6 +97,24 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 [Prioritized Level Replay](https://proceedings.mlr.press/v139/jiang21b.html) ·
 [分阶段人形羽毛球](https://arxiv.org/abs/2511.11218)
 
+### 对手姿态鲁棒性
+
+规划阶段默认把策略输入中的对手朝向和位置固定在同一个参考站姿。有效击球目标由来球与本方状态计算，
+等球和回位时使用本方半场中心。训练价值网络和对手池里的旧策略仍可读原始观测。
+球机开局的对手站位和朝向独立抽样，打破旧训练里双方镜像站位的相关性。正式发球保持课程站位。
+
+现有 132 维原生权重可以继续用 `--warm-start` 训练。导出 132 维 TorchScript 时默认启用相同的输入
+处理，因此可以直接导出一份用于评估。旧权重在屏蔽对手线索后的回球率需要重新验证。
+124 维旧权重可用 `--opponent-invariant` 导出。需要复现旧输入时，训练、回放、接球评测和导出
+都支持 `--full-opponent-observations`。
+
+    python tools/eval_hit_move.py --stage planned_receive --level 3 \
+        --checkpoint /path/to/model.pt --seed 42 --opportunities 2048 \
+        --vary-opponent-stance --output artifacts/opponent_stance_eval.json
+
+加 `--full-opponent-observations` 可以用同一权重、同一站位扰动分布跑旧输入基线。
+比较各球型的无辅助触球率、有效回球率和摔倒率。
+
 ### 诊断和测量
 
 旧默认入口是固定抛球的 `selfplay`。历史 `hit_move` 深高远球的主要失败是来球与站位的

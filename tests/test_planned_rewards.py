@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -94,16 +94,17 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
     pytest.importorskip("gymnasium")
     pytest.importorskip("tensordict")
     pytest.importorskip("rsl_rl.env")
-    spec = importlib.util.spec_from_file_location("test_badminton_wrappers", TASK / "shared_policy_wrapper.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    package = ModuleType("test_badminton_task")
+    package.__path__ = [str(TASK)]
+    sys.modules[package.__name__] = package
+    module = importlib.import_module(f"{package.__name__}.shared_policy_wrapper")
 
     class Court:
         device = torch.device("cpu")
         num_envs = 3
         single_agent_action_dim = 2
         max_episode_length = 100
-        cfg = SimpleNamespace(is_finite_horizon=True)
+        cfg = SimpleNamespace(is_finite_horizon=True, opponent_invariant_actor=True)
         action_manager = SimpleNamespace(get_term=lambda name: SimpleNamespace(_joint_names=("Hip", "Arm")))
         serve_active = torch.tensor([False, True, False])
         serve_server = torch.tensor([-1, 1, -1])
@@ -133,6 +134,7 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
         net = torch.nn.Linear(width, 2)
         with torch.no_grad():
             net.weight.zero_()
+            net.weight[:, 13] = 0.1
             net.bias.fill_(bias)
         path = tmp_path / f"policy{width}.pt"
         torch.jit.trace(net.eval(), torch.zeros(1, width)).save(str(path))
@@ -150,7 +152,9 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
     actions = court.actions.view(3, 2, 2)
     rows = torch.arange(3)
     torch.testing.assert_close(actions[rows, old_side], torch.full((3, 2), 0.15))
-    torch.testing.assert_close(actions[rows, 1 - old_side], torch.tensor([[-0.4, -0.4], [0.7, 0.7], [-0.4, -0.4]]))
+    for row, index in enumerate(old_opponent.tolist()):
+        rival_input = court.obs[f"player_{1 - old_side[row]}"][row:row + 1, :wrapper._opponent_widths[index]]
+        torch.testing.assert_close(actions[row, 1 - old_side[row]], wrapper.opponents[index](rival_input)[0])
     torch.testing.assert_close(reward, court.agent_reward_buf[rows, old_side])
     torch.testing.assert_close(wrapper.learner_side[done == 0], old_side[done == 0])
     torch.testing.assert_close(wrapper._opponent_index[done == 0], old_opponent[done == 0])
@@ -158,6 +162,15 @@ def test_frozen_pool_holds_roles_until_reset_and_credits_only_the_learner(tmp_pa
     assert obs["policy"].shape == (3, 132)
     assert obs["critic"].shape == (3, 137)
     assert "time_outs" not in extras
+    raw_learner = wrapper._select(court.obs, wrapper.learner_side, "player_")
+    torch.testing.assert_close(obs["critic"][:, :132], raw_learner)
+    torch.testing.assert_close(obs["policy"], wrapper.actor_inputs(raw_learner))
+
+    shared = module.SharedPolicyVecEnvWrapper(court)
+    shared_obs, _ = shared.reset()
+    raw_players = torch.cat((court.obs["player_0"], court.obs["player_1"]))
+    torch.testing.assert_close(shared_obs["critic"][:, :132], raw_players)
+    torch.testing.assert_close(shared_obs["policy"], shared.actor_inputs(raw_players))
 
 
 def test_signed_flight_score_uses_actual_net_clearance_and_airborne_bounds(rewards):

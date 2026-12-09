@@ -699,6 +699,8 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
     planned_interception: bool = False
     planned_outcome_rewards: bool = False
     planned_dense_rewards: bool = False
+    opponent_invariant_actor: bool = False
+    independent_feed_opponent: bool = False
     contact_practice_fraction: float = 0.0
     fast_training: bool = False
     planned_reward_gamma: float = 0.995
@@ -4027,6 +4029,7 @@ def apply_stage(
     cfg.planned_interception = bool(preset.get("planned_interception", False))
     cfg.planned_outcome_rewards = cfg.planned_interception and planned_rewards != "legacy"
     cfg.planned_dense_rewards = cfg.planned_interception and planned_rewards == "dense"
+    cfg.opponent_invariant_actor = cfg.planned_interception
     if cfg.planned_outcome_rewards:
         # A training time cap is a terminal draw. Leave its terminal
         # potential at zero and suppress the runner's timeout bootstrap.

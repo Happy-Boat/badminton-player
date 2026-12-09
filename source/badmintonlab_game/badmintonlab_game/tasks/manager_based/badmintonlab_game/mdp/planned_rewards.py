@@ -102,6 +102,9 @@ def agent_planned_progress(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
     sweet_spot = env._sweet_spot_ids[side]
     origins = env.scene.env_origins
     on_turn = env.next_hitter == side
+    recovery_plan = env.plan_valid
+    if env.cfg.opponent_invariant_actor:
+        recovery_plan = torch.zeros_like(recovery_plan)
     candidate = interception_potential(
         robot.data.root_pos_w - origins,
         robot.data.root_lin_vel_w,
@@ -109,7 +112,7 @@ def agent_planned_progress(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
         robot.data.body_lin_vel_w[:, sweet_spot],
         env.plan_stance,
         env.plan_contact,
-        recovery_position(env.plan_contact, env.plan_valid, side),
+        recovery_position(env.plan_contact, recovery_plan, side),
         env.interception_time_left(),
         env.plan_best_slack,
         env.plan_valid,

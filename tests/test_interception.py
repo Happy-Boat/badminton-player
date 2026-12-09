@@ -96,6 +96,27 @@ def test_course_observation_matches_training_geometry():
     updated = feature(env, SimpleNamespace(name="robot_0"), 0)
     torch.testing.assert_close(updated[0, 5], observations[0][0, 5] - 0.02)
 
+    projection_module = load_module("test_actor_inputs", generator.PACKAGE_DIR / "actor_inputs.py")
+    project = projection_module.OpponentInvariantObservation()
+    raw = torch.zeros(2, 132)
+    raw[:, 2:4] = root[:, 0, :2]
+    raw[:, 11:16] = torch.tensor([-1.0, 0.0, 3.3, 0.0, 0.7])
+    raw[:, 124:] = observations[0]
+
+    rival = env.scene["robot_1"].data
+    rival.root_pos_w = torch.tensor([[5.8, 2.0, 0.25], [5.8, 2.0, 0.25]])
+    rival.root_lin_vel_w = torch.tensor([[1.5, 0.6, 0.0], [1.5, 0.6, 0.0]])
+    env._sim_step_counter = 20
+    env._student_interception_plan = None
+    changed = raw.clone()
+    changed[:, 11:16] = torch.tensor([0.0, -1.0, 5.8, 2.0, 0.25])
+    changed[:, 124:] = feature(env, SimpleNamespace(name="robot_0"), 0)
+
+    # Holding the ball and own state fixed, the old off-turn goal shifts.
+    torch.testing.assert_close(raw[0, 124:], changed[0, 124:], atol=0, rtol=0)
+    assert not torch.equal(raw[1, 124:126], changed[1, 124:126])
+    torch.testing.assert_close(project(raw), project(changed), atol=0, rtol=0)
+
 
 def test_warm_start_actor_and_critic_and_torchscript_export(tmp_path):
     modules = pytest.importorskip("rsl_rl.modules")
@@ -133,10 +154,35 @@ def test_warm_start_actor_and_critic_and_torchscript_export(tmp_path):
     checkpoint = tmp_path / "planned.pt"
     scripted = tmp_path / "player.pt"
     torch.save({"model_state_dict": new.state_dict()}, checkpoint)
-    export.export(checkpoint, scripted, "elu", 2.0)
+    export.export(checkpoint, scripted, "elu", 2.0, opponent_invariant=False)
     actor_ts = torch.jit.load(str(scripted))
     with torch.inference_mode():
         torch.testing.assert_close(actor_ts(extended_actor), new.act_inference(new_input).clamp(-2.0, 2.0))
+
+    invariant_path = tmp_path / "player_invariant.pt"
+    export.export(checkpoint, invariant_path, "elu", 2.0)
+    invariant_actor = torch.jit.load(str(invariant_path))
+    project = export.opponent_projection()
+    raw = extended_actor.clone()
+    raw[:, 131] = torch.arange(raw.shape[0]) % 2
+    changed = raw.clone()
+    changed[:, 11:16] = torch.randn_like(changed[:, 11:16]) * 20
+    changed[changed[:, 131] == 0, 124:126] += 6.0
+    assert not torch.equal(actor_ts(raw), actor_ts(changed))
+    with torch.inference_mode():
+        torch.testing.assert_close(invariant_actor(raw), invariant_actor(changed), rtol=0, atol=0)
+        moved_shuttle = raw.clone()
+        moved_shuttle[:, 5] += 1.5
+        assert not torch.equal(invariant_actor(raw), invariant_actor(moved_shuttle))
+        projected = project(raw)
+        torch.testing.assert_close(
+            invariant_actor(raw), new.act_inference(inputs(projected, new_input["critic"])).clamp(-2.0, 2.0)
+        )
+        torch.testing.assert_close(projected[:, :11], raw[:, :11], rtol=0, atol=0)
+        torch.testing.assert_close(projected[:, 16:124], raw[:, 16:124], rtol=0, atol=0)
+        torch.testing.assert_close(projected[::2, 124], (-3.35 - raw[::2, 2]).clamp(-7.0, 7.0))
+        torch.testing.assert_close(projected[1::2, 124:], raw[1::2, 124:], rtol=0, atol=0)
+        torch.testing.assert_close(project(projected), projected, rtol=0, atol=0)
 
 
 def test_submission_mirror_preserves_legacy_observation_order():

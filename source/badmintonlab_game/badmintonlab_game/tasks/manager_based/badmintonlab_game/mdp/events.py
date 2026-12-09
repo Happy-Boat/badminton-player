@@ -727,7 +727,14 @@ def reset_shuttle_for_stage(
                                 root_x = intercept[:, 0] + (root_x - intercept[:, 0]) * scale
                                 root_y = intercept[:, 1] + (root_y - intercept[:, 1]) * scale
 
-                        opponent_xy = -torch.stack((root_x, root_y), dim=-1)
+                        if env.cfg.independent_feed_opponent:
+                            # Draw the opponent independently of the shot
+                            # and the receiver's resulting starting position.
+                            opp_x = torch.empty_like(root_x).uniform_(2.6, 4.6) * side_sign
+                            opp_y = torch.empty_like(root_y).uniform_(-1.5, 1.5)
+                            opponent_xy = torch.stack((opp_x, opp_y), dim=-1)
+                        else:
+                            opponent_xy = -torch.stack((root_x, root_y), dim=-1)
                         assist = float(level_spec.get("assist_fraction", 0.0))
                         if practice or (env.cfg.interception_spawn_assist and assist > 0):
                             probability = assistance[item_index] if practice else assist
@@ -770,11 +777,11 @@ def reset_shuttle_for_stage(
                                 px = torch.where(is_recv, root_x, opponent_xy[:, 0])
                                 py = torch.where(is_recv, root_y, opponent_xy[:, 1])
                                 base_yaw = 0.0 if side == 0 else math.pi
-                                yaw = torch.full(
-                                    (n_rows,), base_yaw, device=device, dtype=dtype
-                                ) + torch.empty(
-                                    n_rows, device=device, dtype=dtype
-                                ).uniform_(-0.10, 0.10)
+                                yaw_jitter = torch.empty(n_rows, device=device, dtype=dtype).uniform_(-0.10, 0.10)
+                                if env.cfg.independent_feed_opponent:
+                                    opponent_yaw = torch.empty_like(yaw_jitter).uniform_(-0.45, 0.45)
+                                    yaw_jitter = torch.where(is_recv, yaw_jitter, opponent_yaw)
+                                yaw = yaw_jitter + base_yaw
                                 _write_root_pose(robot, env, ids, px, py, z, yaw)
                         shot_of_row[rows] = SHOT_INDEX[spec.name]
                         env.active_side[ids] = receivers

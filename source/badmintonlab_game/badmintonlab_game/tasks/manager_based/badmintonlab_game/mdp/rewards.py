@@ -2035,7 +2035,11 @@ def agent_interception_swing(env: ManagerBasedRLEnv, side: int) -> torch.Tensor:
 def agent_interception_recovery(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, side: int) -> torch.Tensor:
     """Recover court coverage while the opponent is on turn."""
     robot = env.scene[asset_cfg.name]
-    delta = recovery_position(env.plan_contact, env.plan_valid, side) - (robot.data.root_pos_w - env.scene.env_origins)[:, :2]
+    recovery_plan = env.plan_valid
+    if env.cfg.opponent_invariant_actor:
+        recovery_plan = torch.zeros_like(recovery_plan)
+    goal = recovery_position(env.plan_contact, recovery_plan, side)
+    delta = goal - (robot.data.root_pos_w - env.scene.env_origins)[:, :2]
     desired = delta / 0.6
     speed = torch.linalg.vector_norm(desired, dim=-1, keepdim=True)
     desired /= speed.clamp_min(1.0)

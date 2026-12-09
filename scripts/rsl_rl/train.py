@@ -266,8 +266,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
     apply_stage(env_cfg, args_cli.stage, planned_rewards=args_cli.planned_rewards)
     env_cfg.fast_training = args_cli.fast_training
+    env_cfg.opponent_invariant_actor &= not args_cli.full_opponent_observations
+    env_cfg.independent_feed_opponent = env_cfg.opponent_invariant_actor
     if env_cfg.planned_interception:
         print(f"[INFO] Planned rewards: {args_cli.planned_rewards}", flush=True)
+        print(f"[INFO] Opponent-independent actor: {env_cfg.opponent_invariant_actor}", flush=True)
     if env_cfg.planned_outcome_rewards and args_cli.stage == "planned_receive":
         env_cfg.terminations.opening_practice = TerminationTermCfg(func=opening_practice_done)
     if args_cli.accelerated:

@@ -24,6 +24,10 @@ def add_rsl_rl_args(parser: argparse.ArgumentParser):
     arg_group.add_argument("--load_run", type=str, default=None, help="Name of the run folder to resume from.")
     arg_group.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file to resume from.")
     arg_group.add_argument(
+        "--full-opponent-observations", action="store_true",
+        help="Use the previous opponent-dependent inputs for a planned-stage baseline.",
+    )
+    arg_group.add_argument(
         "--logger", type=str, default=None, choices={"wandb", "tensorboard", "neptune"}, help="Logger module to use."
     )
     arg_group.add_argument(

@@ -55,6 +55,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         apply_stage(env_cfg, args_cli.stage)
         env_cfg.interception_spawn_assist = False
         env_cfg.curriculum_window = 10**15
+    env_cfg.opponent_invariant_actor &= not args_cli.full_opponent_observations
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
     if env_cfg.planned_interception and args_cli.experiment_name is None:
         agent_cfg.experiment_name = args_cli.stage

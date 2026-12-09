@@ -7,6 +7,8 @@ import torch
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
+from .actor_inputs import OpponentInvariantObservation
+
 
 class SharedPolicyVecEnvWrapper(VecEnv):
     """Expose N two-player courts as 2N independent samples to RSL-RL."""
@@ -19,6 +21,10 @@ class SharedPolicyVecEnvWrapper(VecEnv):
         self.num_envs = 2 * self.court_count
         self.num_actions = self.unwrapped.single_agent_action_dim
         self.max_episode_length = self.unwrapped.max_episode_length
+        self.actor_inputs = (
+            OpponentInvariantObservation().to(self.device)
+            if getattr(self.cfg, "opponent_invariant_actor", False) else None
+        )
         self.env.reset()
 
     @property
@@ -41,12 +47,13 @@ class SharedPolicyVecEnvWrapper(VecEnv):
         return self.unwrapped.seed(seed)
 
     def _agent_obs(self, obs_dict: dict[str, torch.Tensor]) -> TensorDict:
-        policy = torch.cat((obs_dict["player_0"], obs_dict["player_1"]), dim=0)
+        raw = torch.cat((obs_dict["player_0"], obs_dict["player_1"]), dim=0)
         if "critic_0" in obs_dict:
             privileged = torch.cat((obs_dict["critic_0"], obs_dict["critic_1"]), dim=0)
-            critic = torch.cat((policy, privileged), dim=-1)
+            critic = torch.cat((raw, privileged), dim=-1)
         else:
-            critic = policy
+            critic = raw
+        policy = self.actor_inputs(raw) if self.actor_inputs is not None else raw
         return TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
 
     def get_observations(self):
@@ -95,6 +102,10 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         self.num_actions = self.unwrapped.single_agent_action_dim
         self.max_episode_length = self.unwrapped.max_episode_length
         self.pool_mode = isinstance(opponent_checkpoint, list)
+        self.actor_inputs = (
+            OpponentInvariantObservation().to(self.device)
+            if getattr(self.cfg, "opponent_invariant_actor", False) else None
+        )
         paths = opponent_checkpoint if self.pool_mode else [opponent_checkpoint]
         if not paths:
             raise ValueError("Pass at least one TorchScript opponent.")
@@ -180,12 +191,13 @@ class FrozenOpponentVecEnvWrapper(VecEnv):
         return torch.where((side == 0).unsqueeze(-1), first, second)
 
     def _agent_obs(self, obs: dict[str, torch.Tensor]) -> TensorDict:
-        policy = self._select(obs, self.learner_side, "player_")
+        raw = self._select(obs, self.learner_side, "player_")
         if "critic_0" in obs:
             privileged = self._select(obs, self.learner_side, "critic_")
-            critic = torch.cat((policy, privileged), dim=-1)
+            critic = torch.cat((raw, privileged), dim=-1)
         else:
-            critic = policy
+            critic = raw
+        policy = self.actor_inputs(raw) if self.actor_inputs is not None else raw
         return TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
 
     def get_observations(self):

@@ -47,6 +47,9 @@ parser.add_argument(
 )
 parser.add_argument("--checkpoint", required=True, help="Native RSL-RL checkpoint to evaluate.")
 parser.add_argument("--legacy-checkpoint", action="store_true", help="Run a 124-input baseline on the planned court.")
+parser.add_argument("--full-opponent-observations", action="store_true", help="Use the old planned actor inputs.")
+parser.add_argument("--vary-opponent-stance", action="store_true",
+                    help="Independently vary the opponent's position and yaw on planned ball-machine feeds.")
 parser.add_argument("--num_envs", type=_positive_int, default=32, help="Number of parallel two-player courts.")
 parser.add_argument("--level", type=_nonnegative_int, help="Evaluate only this stage curriculum level.")
 parser.add_argument("--opportunities", type=_positive_int, default=1024, help="Number of completed opening receives.")
@@ -84,6 +87,8 @@ args_cli.headless = True
 args_cli.enable_cameras = False
 if args_cli.output.exists():
     parser.error(f"output already exists; refusing to overwrite: {args_cli.output}")
+if args_cli.vary_opponent_stance and args_cli.stage != "planned_receive":
+    parser.error("--vary-opponent-stance requires planned_receive.")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -269,6 +274,8 @@ def _summarize(records: list[dict]) -> dict:
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg, agent_cfg) -> None:
     apply_stage(env_cfg, args_cli.stage)
+    env_cfg.opponent_invariant_actor &= not (args_cli.legacy_checkpoint or args_cli.full_opponent_observations)
+    env_cfg.independent_feed_opponent = args_cli.vary_opponent_stance
     env_cfg.interception_spawn_assist = False
     env_cfg.curriculum_window = 10**15
     if args_cli.no_single_side:
@@ -615,6 +622,8 @@ def main(env_cfg, agent_cfg) -> None:
     result = {
         "schema_version": 1,
         "checkpoint": str(checkpoint),
+        "opponent_invariant_actor": env_cfg.opponent_invariant_actor,
+        "vary_opponent_stance": env_cfg.independent_feed_opponent,
         "seed": int(env_cfg.seed),
         "requested_opportunities": args_cli.opportunities,
         "actual_opportunities": len(records),
