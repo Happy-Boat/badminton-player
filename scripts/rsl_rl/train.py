@@ -25,7 +25,10 @@ parser.add_argument("--num_envs", type=int, default=None, help="Number of two-pl
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
 parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
 parser.add_argument("--time-budget-hours", type=float, default=None, help="Wall time per training invocation.")
-parser.add_argument("--warm-start", help="Load a legacy or planned MLP actor and critic with a fresh optimizer.")
+parser.add_argument("--warm-start", help="Load a native MLP actor and compatible critic with a fresh optimizer.")
+parser.add_argument("--serve-teacher", help="Native MLP checkpoint or TorchScript expert for opening serves.")
+parser.add_argument("--receive-teacher", help="Native MLP checkpoint or TorchScript expert for ball-machine returns.")
+parser.add_argument("--teacher-updates", type=int, default=300, help="PPO updates over which teacher guidance decays.")
 parser.add_argument(
     "--reset-noise",
     action="store_true",
@@ -171,6 +174,10 @@ if args_cli.warm_start and (
     args_cli.stage not in ("planned_receive", "planned_match") or args_cli.resume or args_cli.checkpoint
 ):
     parser.error("--warm-start requires a planned stage and cannot be combined with --resume or --checkpoint")
+if args_cli.serve_teacher or args_cli.receive_teacher:
+    if (args_cli.stage != "planned_match" or args_cli.distributed or args_cli.frozen_opponent
+            or args_cli.serve_return_data or args_cli.teacher_updates < 1):
+        parser.error("Opening teachers require single-process planned_match with built-in openings and positive updates.")
 if args_cli.accelerated and (
     args_cli.stage not in ("planned_receive", "planned_match")
     or args_cli.serve_return_data or args_cli.frozen_opponent
@@ -211,6 +218,7 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapp
 )
 
 from common import load_interception_warmstart, prepare_agent_cfg
+from skill_transfer import OpeningSkillTransfer
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
@@ -408,8 +416,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             runner.add_git_repo_to_log(__file__)
         if args_cli.warm_start:
             warm_start = retrieve_file_path(args_cli.warm_start)
-            load_interception_warmstart(runner, warm_start)
-            print(f"[INFO] Warm-started actor and critic from {warm_start}", flush=True)
+            critic_restored = load_interception_warmstart(runner, warm_start)
+            parts = "actor and critic" if critic_restored else "actor"
+            print(f"[INFO] Warm-started {parts} from {warm_start}", flush=True)
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             if args_cli.reset_optimizer:
@@ -438,6 +447,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 elif getattr(policy, "std", None) is not None:
                     policy.std.fill_(args_cli.noise_std)
             print(f"[INFO] Reset action noise std to {args_cli.noise_std}")
+        teacher_paths = {
+            role: retrieve_file_path(path)
+            for role, path in (("serve", args_cli.serve_teacher), ("receive", args_cli.receive_teacher))
+            if path
+        }
+        if teacher_paths:
+            transfer = OpeningSkillTransfer(
+                runner, teacher_paths, args_cli.teacher_updates, agent_cfg.policy.activation, agent_cfg.clip_actions
+            )
+            transfer.attach()
+            print(f"[INFO] Opening teachers: {teacher_paths}; guidance decays over {args_cli.teacher_updates} updates.")
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
         if args_cli.time_budget_hours is None:

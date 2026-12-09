@@ -16,7 +16,7 @@ from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 
 from .mdp.flight_backend import FlightRollout
 from .mdp.outgoing import outgoing_quality
-from .mdp.practice import practice_success, update_practice_counts
+from .mdp.practice import practice_success, promotion_window_ready, update_practice_counts
 from .mdp.shuttle import (
     SHOT_INDEX,
     estimate_drag_k,
@@ -294,6 +294,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             self.plan_updated_step = torch.zeros(n, dtype=torch.long, device=self.device)
             self.opening_reachable = torch.zeros(n, dtype=torch.bool, device=self.device)
             self._episode_fell = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+            self._currently_fallen = torch.zeros_like(self._episode_fell)
             self.opening_return = torch.zeros(n, dtype=torch.bool, device=self.device)
             self.spawn_assistance_assigned = torch.zeros_like(self.opening_return)
             self.contact_practice = torch.zeros_like(self.opening_return)
@@ -1712,6 +1713,12 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             legal_feed = self.opening_return[env_ids] & ~serve_mask
             legal_serve = self.verified_serve[env_ids] & serve_mask
             episode_metrics["Metrics/Plan/opening_reachable"] = self.opening_reachable[env_ids].float().mean()
+            live_attempts = simulated & serve_mask & (self._shuttle_level[env_ids] >= 0)
+            live_serves = live_attempts & legal_serve
+            episode_metrics["Metrics/ServeRally/serve_attempts"] = live_attempts.sum()
+            episode_metrics["Metrics/ServeRally/legal_serves"] = live_serves.sum()
+            episode_metrics["Metrics/ServeRally/receiver_contacts"] = (live_serves & (receiver_hits > 0)).sum()
+            episode_metrics["Metrics/ServeRally/first_returns"] = (live_serves & self.opening_return[env_ids]).sum()
         unassisted = ~self.spawn_assistance_assigned[env_ids] if self.cfg.planned_interception else simulated
         if self._opening_practice_level is not None:
             practice = simulated & (self._shuttle_level[env_ids] < 0)
@@ -1832,7 +1839,18 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self._curriculum_shot_counts.scatter_add_(
                     1, shot.clamp_min(0).unsqueeze(0).expand_as(indicators), indicators
                 )
-            if self._curriculum_episodes >= self.cfg.curriculum_window:
+            check_window = self._curriculum_episodes >= self.cfg.curriculum_window
+            expected = []
+            if check_window and self.cfg.planned_interception:
+                expected = [SHOT_INDEX[item["type"]] for item in self._curriculum_levels[-1]["shots"]
+                            if item["weight"] > 0.0]
+            if check_window and self.cfg.planned_outcome_rewards:
+                check_window = promotion_window_ready(
+                    self._curriculum_episodes, self.cfg.curriculum_window,
+                    self._curriculum_shot_counts[0, expected], self._curriculum_serve_count,
+                    self.cfg.curriculum_serve_target > 0.0,
+                )
+            if check_window:
                 ret = self._curriculum_return_sum / max(self._curriculum_return_count, 1)
                 fall_rate = self._curriculum_fall_count / max(self._curriculum_episodes, 1)
                 serve_rate = self._curriculum_serve_sum / max(self._curriculum_serve_count, 1)
@@ -1848,8 +1866,6 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 shots_ok = True
                 if self.cfg.planned_interception:
                     count, successes, falls = self._curriculum_shot_counts
-                    expected = [SHOT_INDEX[item["type"]] for item in self._curriculum_levels[-1]["shots"]
-                                if item["weight"] > 0.0]
                     rates = successes / count.clamp_min(1)
                     fall_rates = falls / count.clamp_min(1)
                     shots_ok = bool(
@@ -2135,6 +2151,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
             if self.cfg.planned_outcome_rewards:
                 self._planned_potential[env_ids] = 0.0
             self._episode_fell[env_ids] = False
+            self._currently_fallen[env_ids] = False
             self.verified_serve[env_ids] = False
             self._outgoing_pressure[env_ids] = 0.0
             self.outgoing_prediction[env_ids] = 0.0

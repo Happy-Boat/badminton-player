@@ -39,6 +39,16 @@ def test_discounted_progress_telescopes_across_plan_switches_and_reset(rewards):
     torch.testing.assert_close(value, torch.zeros(2))
 
 
+def test_promotion_window_retains_rare_shot_and_serve_evidence(rewards):
+    from test_badminton_mdp.practice import promotion_window_ready
+
+    assert not promotion_window_ready(2048, 2048, torch.tensor([1800, 110]), 145, True)
+    assert not promotion_window_ready(2200, 2048, torch.tensor([1850, 130]), 97, True)
+    assert promotion_window_ready(2320, 2048, torch.tensor([1900, 154]), 145, True)
+    assert promotion_window_ready(2048, 2048, torch.tensor([], dtype=torch.long), 2048, True)
+    assert promotion_window_ready(2048, 2048, torch.tensor([1800, 140]), 0, False)
+
+
 def test_stance_swing_and_reach_are_distinct_signals(rewards):
     root = torch.tensor([[-3.0, 0.0, 0.7], [-1.0, 0.0, 0.7], [-3.0, 0.0, 0.7], [-3.0, 0.0, 0.7]])
     contact = torch.tensor([[-2.55, 0.0, 1.2]]).expand_as(root)

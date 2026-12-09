@@ -141,7 +141,7 @@ def test_warm_start_actor_and_critic_and_torchscript_export(tmp_path):
     old.critic_obs_normalizer.update(critic * 3)
     legacy_path = tmp_path / "legacy.pt"
     torch.save({"model_state_dict": old.state_dict()}, legacy_path)
-    common.load_interception_warmstart(SimpleNamespace(alg=SimpleNamespace(policy=new)), legacy_path)
+    assert common.load_interception_warmstart(SimpleNamespace(alg=SimpleNamespace(policy=new)), legacy_path)
 
     extra = torch.randn(17, 8)
     extended_actor = torch.cat((actor, extra), dim=-1)
@@ -150,6 +150,16 @@ def test_warm_start_actor_and_critic_and_torchscript_export(tmp_path):
     with torch.inference_mode():
         torch.testing.assert_close(old.act_inference(old_input), new.act_inference(new_input))
         torch.testing.assert_close(old.evaluate(old_input), new.evaluate(new_input))
+
+    with_new_critic = policy(132, 141)
+    critic_initial = {name: param.clone() for name, param in with_new_critic.critic.state_dict().items()}
+    assert not common.load_interception_warmstart(
+        SimpleNamespace(alg=SimpleNamespace(policy=with_new_critic)), legacy_path
+    )
+    with torch.inference_mode():
+        torch.testing.assert_close(old.act_inference(old_input), with_new_critic.act_inference(new_input))
+    for name, param in with_new_critic.critic.state_dict().items():
+        torch.testing.assert_close(critic_initial[name], param, rtol=0, atol=0)
 
     checkpoint = tmp_path / "planned.pt"
     scripted = tmp_path / "player.pt"

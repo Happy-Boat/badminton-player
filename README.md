@@ -49,7 +49,8 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 出球质量进入原有势值，触球前的准备势值按 0.20 秒时间常数逐渐衰减，让机器人转入回位。
 终止状态的势值为零，`gamma` 从 PPO 读取。反复跑进跑出或等待目标刷新不会积累折扣后的额外收益。
 有站位辅助的球继续提供训练样本。晋级和练习采样的能力估计使用随机分配的无辅助样本，
-主课程在 2048 次无辅助回合后检查总门槛，并保留每种球型至少 128 次的检查。
+主课程从 2048 个无辅助回合开始检查样本量。每个必练球型和单独设有门槛的发球都累计到
+至少 128 次后才判定晋级，样本较少的球型可以跨过总回合数门槛继续累计。
 
 从零开始可先跑 `planned_receive --accelerated`，再用习得接球的 checkpoint 热启动
 `planned_match --accelerated`。已有能稳定回球的策略可直接进入对战训练。
@@ -69,6 +70,27 @@ actor 和 critic 的初始输出，新增的八维特征从零权重开始参与
 和 [Grześ 对终止势值的处理](https://aamas.csc.liv.ac.uk/Proceedings/aamas2017/pdfs/p565.pdf)。
 接球、挥拍和对战分开练习的设计参考了 [人形羽毛球分阶段训练](https://arxiv.org/abs/2511.11218)
 与 [多智能体竞争训练](https://arxiv.org/abs/1710.03748)。
+
+### 复用旧发球和接球权重
+
+`--warm-start` 接受本项目 124 维或 132 维的原生 RSL-RL MLP checkpoint，加载 actor
+和观测归一化，并新建优化器。critic 输入兼容时也一起加载。124 维权重的八个规划输入从零权重开始。
+已有接球机能力时可用它作底座，再把发球和接球专家同时传给训练入口。
+
+    python scripts/rsl_rl/train.py --headless --stage planned_match \
+        --accelerated --fast-training --warm-start /path/to/receive_model.pt \
+        --serve-teacher /path/to/serve_model.pt --receive-teacher /path/to/receive_model.pt \
+        --num_envs 1024 --seed 42 --time-budget-hours 8 --run_name opening_transfer
+
+两位老师都接受 124 或 132 维原生 MLP 或 TorchScript。TorchScript 只有导出策略时可省略
+`--warm-start`，用两位老师监督初始化后的学生。旧原生 MLP 需沿用其训练时的激活函数配置。
+老师只在各自熟悉的开局阶段提供动作标签。学生负责仿真里的每一步动作，PPO 更新后才加入模仿更新，
+且学生继续使用抗对手姿态干扰的输入。默认老师权重在本次训练的前 300 次 PPO 更新中逐渐降到零，
+可用 `--teacher-updates` 调整。方法参考 [Policy Distillation](https://arxiv.org/abs/1511.06295)
+和 [DAgger 对学生策略所访问状态的标注](https://proceedings.mlr.press/v15/ross11a.html)。
+
+`tools/report_training.py` 显示老师样本数和模仿损失，还分开报告完整对局的合法发球率、接到发球的比例
+和把合法发球回过去的比例。球机回球率用于衡量专项能力，完整对局的接发指标用于衡量迁移。
 
 ### 加速训练
 

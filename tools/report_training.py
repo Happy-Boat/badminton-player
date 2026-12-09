@@ -57,6 +57,8 @@ def main() -> None:
 
     step, _ = last("Train/mean_reward")
     if step is None:
+        step, _ = last("Perf/total_fps")
+    if step is None:
         print("no scalars yet")
         return
 
@@ -92,18 +94,25 @@ def main() -> None:
     line("practice share", "Metrics/Practice/reset_fraction", "{:.3f}")
     line("short feed share", "Metrics/Plan/contact_practice_fraction", "{:.3f}")
 
-    def plan_ratio(label, numerator, denominator):
-        numerators = {event.step: event.value for event in series(f"Metrics/Plan/{numerator}")[-args.window:]}
-        denominators = {event.step: event.value for event in series(f"Metrics/Plan/{denominator}")[-args.window:]}
+    def ratio(label, group, numerator, denominator):
+        numerators = {event.step: event.value for event in series(f"Metrics/{group}/{numerator}")[-args.window:]}
+        denominators = {event.step: event.value for event in series(f"Metrics/{group}/{denominator}")[-args.window:]}
         common = numerators.keys() & denominators.keys()
         opportunities = sum(denominators[step] for step in common)
         if opportunities > 0:
             rate = sum(numerators[step] for step in common) / opportunities
             print(f"{label:<26}: {rate:.2%} (recent training batches)")
 
-    plan_ratio("unassisted legal return", "unassisted_returns", "unassisted_opportunities")
-    plan_ratio("reachable to contact", "unassisted_reachable_contacts", "unassisted_reachable")
-    plan_ratio("contact to legal return", "unassisted_returns", "unassisted_contacts")
+    ratio("unassisted legal return", "Plan", "unassisted_returns", "unassisted_opportunities")
+    ratio("reachable to contact", "Plan", "unassisted_reachable_contacts", "unassisted_reachable")
+    ratio("contact to legal return", "Plan", "unassisted_returns", "unassisted_contacts")
+    ratio("live legal serve", "ServeRally", "legal_serves", "serve_attempts")
+    ratio("live serve to contact", "ServeRally", "receiver_contacts", "legal_serves")
+    ratio("live serve to legal return", "ServeRally", "first_returns", "legal_serves")
+    for role in ("serve", "receive"):
+        if f"Loss/teacher_{role}_samples" in tags:
+            line(f"{role} teacher n", f"Loss/teacher_{role}_samples", "{:.0f}")
+            line(f"{role} teacher loss", f"Loss/teacher_{role}")
     for tag in sorted(tag for tag in tags if tag.startswith("Metrics/Practice/") and tag.endswith("_estimated_return")):
         line(tag.split("/")[-1].removesuffix("_estimated_return"), tag)
     for tag in ("Episode_Termination/fell_0", "Episode_Termination/fell_1", "Episode_Termination/time_out"):

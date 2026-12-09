@@ -3,6 +3,20 @@
 import torch
 
 
+def promotion_window_ready(
+    episodes: int,
+    window: int,
+    shot_counts: torch.Tensor,
+    serve_attempts: int,
+    check_serves: bool,
+) -> bool:
+    """Wait for enough evidence from each required opening skill."""
+    minimum = 128
+    return episodes >= window and (not check_serves or serve_attempts >= minimum) and bool(
+        (shot_counts >= minimum).all()
+    )
+
+
 def update_practice_counts(counts: torch.Tensor, shot: torch.Tensor, valid: torch.Tensor, returned: torch.Tensor) -> None:
     """Track recent per-shot attempts and completed returns without host reads."""
     batch = torch.zeros_like(counts)
